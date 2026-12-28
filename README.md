@@ -1,0 +1,182 @@
+# Virtual INS with an error-state Kalman filter, GPS, wheel sensor and barometer (ESP32)
+
+A strapdown inertial navigation system running at 100 Hz on an ESP32, simulated in Wokwi, with a 16-state error-state Kalman filter and a live 3D viewer in the browser.
+
+- **Simulation:** https://wokwi.com/projects/484083621087672321
+- **Simulation and viewer on one page:** https://nicehashpuppies-cpu.github.io/ins-viewer/side-by-side.html
+- **Live viewer:** `index.html`, online at https://nicehashpuppies-cpu.github.io/ins-viewer/ (source: https://github.com/nicehashpuppies-cpu/ins-viewer). Each run of the simulation picks its own 5-digit code, printed at the end of every line; type it into the viewer to connect. Keep the Wokwi tab visible in its own window, because the browser slows the simulation when it is hidden.
+- **Status (28 Dec 2026):** the Wokwi project matches these files, including the per-run code in `sketch.ino`.
+
+## What it does
+
+1. Calibrates for 2 s at rest: gyro bias, gravity magnitude, starting roll and pitch.
+2. Runs two navigators on the same IMU data:
+   - **Free INS:** quaternion attitude from the gyro, specific force rotated to the earth frame, gravity removed, integrated twice to velocity and position.
+   - **INS + Kalman filter:** the same mechanization plus an error-state Kalman filter.
+3. Publishes both solutions over MQTT 10 times a second. The viewer shows the filtered attitude as a solid board and the free INS as a faint one, with both position paths.
+
+## Try it
+
+Start the simulation, wait for "Navigating!", then type a command in the box under the serial output and press Enter:
+
+| Command | What it does | What to look for |
+|---|---|---|
+| `ax 0.01` | adds a 0.01 g accelerometer error | free INS runs away, filter holds position |
+| `gz 0.5` | adds a 0.5 °/s gyro error | free INS yaw drifts, filter learns the bias |
+| `push` | a real 0.98 m move along x | both navigators show 0.98 m |
+| `drive` | a real 23.5 m drive along x, cruising at 2 m/s | `x` follows `true` |
+| `noise 1` | adds realistic MPU-6050 noise | free INS drifts, filter holds position |
+| `vib 0.1` | adds strong vibration, 0.1 g | the filter never sees "still"; the wheel sensor and GPS hold it |
+| `gps 0` | ignores the GPS (`gps 1` to use it again) | the wheel sensor still holds it |
+| `wheel 0` | ignores the wheel sensor (`wheel 1` to use it again) | with `gps 0` and vibration on, the filter now drifts |
+| `baro 0` | ignores the barometer (`baro 1` to use it again) | `z` is no longer corrected |
+| `spoof 100` | fakes the GPS position by 100 m (`spoof 0` to stop) | GPS shows `BAD`, `x` still follows `true` |
+| `clear` | removes all added errors, noise and vibration | |
+
+Click the GPS module while the simulation runs to cut its signal or scale its errors. `true` in the output is the real position along x.
+
+`ax`, `ay`, `az` are in g and `gx`, `gy`, `gz` in °/s. Wokwi's own sensor sliders move in steps of 0.05 g and 1 °/s, which is too coarse for a realistic bias.
+
+Checked in Wokwi: the loop holds 100 Hz (printed on every line), `push` gives 0.98 m on both navigators, `ax 0.01` leaves the filter's position unchanged, and `gz 0.5` is estimated as 0.49 °/s within a few seconds.
+
+## The filter
+
+Error state, 16 elements: position, velocity, attitude (small rotation in the body frame), accelerometer bias, gyro bias, wheel size error.
+
+- **Propagation:** F = I + A·dt with δv̇ = −R[a]×δθ − R·δb_a, δθ̇ = −[ω]×δθ − δb_g, and bias random walks.
+- **Updates while the sensor is detected as still:**
+  - ZUPT (zero velocity)
+  - ZARU (zero angular rate, so the gyro reading equals the bias)
+  - gravity / tilt (accel reading = Rᵀg + b_a)
+- Measurements are applied as sequential scalar updates, so no matrix inverse is needed on the microcontroller. The covariance step uses only the non-zero blocks of F (about 850 multiplies instead of 8192). The estimated error is injected into the nominal state and reset after each update.
+
+## Test results (desktop harness, `test/test_kf.cpp`, 60 s after the error appears)
+
+| Error injected | Free INS | With filter |
+|---|---|---|
+| Accel X bias 0.01 g | x drifts 177 m | position held at 0.00 m |
+| Gyro Z bias 0.5 °/s | yaw drifts 30° | yaw held at 0.0°, bias estimated as 0.504 °/s |
+| Real move: +0.1 g for 1 s, −0.1 g for 1 s (0.98 m) | 0.98 m | 0.98 m |
+| Several accel and gyro biases at once | 1.9 km off | position held, roll/pitch within 0.6° |
+
+## GPS
+
+- **Module:** `gps-neo6m.chip.c` is a custom Wokwi chip that sends standard NMEA text (RMC and GGA) once a second at 9600 baud. Errors follow the NEO-6M datasheet: 2.5 m CEP position, 0.1 m/s speed. The slow wander of the position error (60 s) is assumed.
+- **Simulation only:** the chip cannot see satellites, so the sketch sends it the true motion on its RX wire (`$SIM,...`). The filter never sees that data.
+- **Reader:** `gps.h` checks each sentence's checksum and converts the fix to metres from the start. It is written for standard NMEA, but has not been tried with a real module.
+- **Fusion:** loosely coupled. Each fix updates position and horizontal velocity as five scalar measurements.
+- **Cruising:** steady motion feels like standing still to an IMU. The still detector is overruled when the GPS speed, or the filter's own speed if it is confident, is above 0.5 m/s.
+
+Results with noise on (`test/test_gps.cpp`, runs the real chip code, 40 random runs). Horizontal error at the end, medians:
+
+| Case | Free INS | Filter, no GPS | Filter + GPS |
+|---|---|---|---|
+| Vibration 0.1 g, 60 s | 76 m | 76 m | 1.6 m |
+| Vibration 0.1 g, 10 min | 190 km | 190 km | 3.5 m |
+| Drive 23.5 m with vibration 0.1 g | 18 m | 18 m | 0.9 m |
+| Drive 43 m, GPS lost for 10 s while cruising | 69 m | 43 m | 1.8 m |
+| Drive 23.5 m, no vibration | 18 m | 0.1 m | 0.4 m |
+| Still, 10 min | 190 km | under 1 mm | 0.05 m |
+
+On an easy case the GPS makes the filter slightly worse, because its own error of a few metres leaks in.
+
+### Checking each fix
+
+A fix is ignored if its position is more than 3 standard deviations, or its speed more than 5, from what the filter expects. The standard deviation combines the filter's own uncertainty with the GPS error, so the limit widens during an outage or under vibration. The map origin is set only after two fixes in a row agree within 10 m.
+
+| False GPS signal | No check | With check | Worst moment, median run | Worst moment, any of 40 runs |
+|---|---|---|---|---|
+| 1 km jump during a 43 m drive | 379 m | 1.5 m | 12 m | 70 m |
+| 100 m shift for 30 s, vibration 0.1 g | 23 m | 7.6 m | 39 m | 133 m |
+| 60 m reflections every 7 s, vibration 0.1 g | 5.3 m | 1.4 m | 1.6 m | 3.4 m |
+| 100 m jump while still | 0.02 m | 0.00 m | 0.00 m | 0.00 m |
+| Slow walk to 51 m, vibration 0.1 g | 33 m | 27 m | 28 m | 43 m |
+
+A slow, patient fake still works while the sensor is moving or shaking.
+
+The first version of this check locked out good fixes: after a gentle start (0.02 g) the filter thought it was still and rejected the correct GPS for the rest of the drive, ending 59 m off. Now, if the filter says "still" and GPS reports a believable speed (0.5 to 3 m/s), the filter raises its own speed uncertainty instead. That case ends 2.2 m off.
+
+Checked in Wokwi before the fix check was added, with `noise 1`, `vib 0.1` and `drive`: 0.7 m off about 6 s after the drive ended and 0.9 m about 30 s after that, still at 100 Hz.
+
+## Wheel sensor and barometer
+
+- **Wheel sensor:** `wheel.chip.c` is a custom Wokwi chip that gives one pulse per 5 cm, with a second signal for direction. Its tyre is up to 2% off its nominal size. Click it to make the wheel jam (0%) or spin (200%).
+- **Wheel to speed:** an interrupt counts pulses and notes the time of the last one; `wheel.h` turns that into speed 5 times a second. Each reading is slightly old, so the filter brings it up to date with the measured acceleration.
+- **Fusion:** forward speed, plus the assumption that a vehicle does not slide sideways or jump. The filter also estimates the tyre size error. A speed more than 5 standard deviations off is ignored.
+- **Barometer:** a BMP180 on the same I2C bus, read without ever waiting. `bmp180.h` reproduces the datasheet's worked example (15.0 °C, 69964 Pa).
+
+Results with noise on (`test/test_vehicle.cpp`, 40 random runs, medians, real GPS and wheel chip code, barometer modelled). The winding drive is 1.4 km at 5 m/s. Horizontal error at the end:
+
+| Case | Motion sensor + GPS check only | With wheel and barometer | Worst moment, any run |
+|---|---|---|---|
+| Vibration 0.1 g, no GPS, 60 s | 70 m | 0.04 m | 0.1 m |
+| Vibration 0.1 g, no GPS, 10 min | 207 km | 0.1 m | 0.5 m |
+| Slow fake GPS to 51 m, vibration | 26 m | 0.2 m | 0.5 m |
+| Gentle start 0.02 g, no GPS (59 m drive) | 59 m | 1.1 m | 2.0 m |
+| Winding drive, GPS on | 3.7 m | 3.0 m | 6.5 m |
+| Winding drive, no GPS at all | 992 m | 9.9 m | 44 m |
+| Winding drive, GPS lost for the last 4 min | 621 m | 6.5 m | 35 m |
+| Same, with vibration | 3.0 km | 9.2 m | 35 m |
+| Winding drive, GPS jumps 1 km and stays there | 2.6 km | 6.5 m | 35 m |
+| Winding drive, wheel jams 20 s, GPS on | 3.7 m | 3.1 m | 6.6 m |
+| Winding drive, wheel jams 20 s, no GPS | 992 m | 11 m | 44 m |
+
+Checked in Wokwi with `noise 1`, `vib 0.1`, `gps 0` and `drive`: 0.12 m off about 5 s after the drive ended, at 100 Hz. With `spoof 100` the GPS showed `BAD` and `x` stayed put; with `gps 0` and `wheel 0` the filter began to drift again.
+
+In Wokwi, `chip_init` stops at `uart_init` if the transmit pin is `NO_PIN`, and nothing after it runs. The wheel chip therefore has an unused `TX` pin.
+
+Height error at the end of the winding drive falls from 2.8 m to 0.3 m with GPS on, and from 4.2 m to 0.3 m without.
+
+The 1 km row shows that the GPS check alone fails when a false signal lasts for minutes: the filter's own uncertainty grows until it accepts it. The wheel sensor keeps that uncertainty small.
+
+## Results with sensor noise, no GPS (`test/test_noise.cpp`, 40 random runs of 65 s)
+
+Accelerometer noise is the datasheet's 400 µg/√Hz. Gyro noise is 0.010 °/s/√Hz, measured on a real MPU-6050 by [Rudyk et al., 2020](https://www.mdpi.com/1424-8220/20/17/4841), twice the datasheet value. The slow bias wander is an assumed value. Position errors are medians:
+
+| Case | Free INS | With filter |
+|---|---|---|
+| Still | 87 m | under 1 mm |
+| Real 0.98 m push | 87 m | 6 mm |
+| Six pushes, 5.9 m in total | 87 m | 16 mm |
+| Accel error 0.05 g | 897 m | 1 mm |
+| Roll 90° | 87 m | 16 mm |
+| Vibration 0.02 g | 87 m | under 1 mm |
+| Vibration 0.1 g | 87 m | 87 m (never detected as still) |
+| Gentle 0.03 g push, 0.29 m | 87 m | 0.29 m (push missed) |
+
+The first still detector failed this test: it compared only the size of the acceleration with gravity, with limits tuned for a noise-free sensor, so with noise it never reported "still". Widening its limits stopped the drift but hid the 0.98 m push. The current detector compares the whole acceleration vector with what the filter expects.
+
+## Known limits
+
+- Without GPS and the wheel sensor, the filter can only correct while the sensor is still.
+- The wheel updates assume a vehicle that does not slide sideways. They would be wrong for a boat, a drone or a skidding car.
+- Heading cannot be observed at rest: in 10 minutes of vibration while parked it wandered by 22°. While driving with GPS and the wheel sensor it stayed within 0.2° (median). Without GPS it drifts, and that is most of the remaining error. The start heading is assumed to be east (+x).
+- Without the wheel sensor, the GPS check catches jumps, but not a false position that creeps away slowly while the sensor is moving or shaking, or a jump that lasts for minutes.
+- The barometer drifts with the weather. That drift is simulated with an assumed value. A barometer height change while the sensor is still is mostly ignored.
+- The `drive` command only goes straight. Turns are tested on the desktop, not in Wokwi.
+- The Earth's rotation (about 15 °/hour) and curvature are not modelled.
+- A horizontal accel bias cannot be told apart from a small tilt (about 0.57° per 0.01 g). The filter splits the error between the two, which is the textbook result.
+- Pushes gentler than roughly 0.03 g look like a bias or tilt and are missed.
+- Vibration of about 0.1 g hides the fact that the sensor is still. The wheel sensor shows it, and GPS keeps the error to a few metres; without either, the filter drifts.
+- Any reading that stays steady for 3 s with no rotation is accepted as still, even if the filter expected a different tilt. This lets it recover from a wrong tilt, but a push held that steadily would be misread.
+- The noise is simulated. The detector limits have not been checked on a physical MPU-6050.
+
+## Files
+
+- `sketch.ino`: hardware access, WiFi/MQTT, main loop
+- `ins_kf.h`: navigator and Kalman filter, plain C++ (runs on the ESP32 and on a PC)
+- `gps.h`: NMEA reader
+- `gps-neo6m.chip.c`, `gps-neo6m.chip.json`: the simulated GPS module
+- `wheel.h`: wheel pulses to speed
+- `wheel.chip.c`, `wheel.chip.json`: the simulated wheel sensor
+- `bmp180.h`: barometer arithmetic
+- `test/test_vehicle.cpp`: desktop test with every sensor (`g++ -O2 -Itest/mock test/test_vehicle.cpp -o test_vehicle && ./test_vehicle`)
+- `diagram.json`: Wokwi parts and wiring
+- `test/test_gps.cpp`: desktop test with GPS (`g++ -O2 -Itest/mock test/test_gps.cpp -o test_gps && ./test_gps`)
+- `imu_noise.h`: sensor noise and vibration model
+- `test/test_noise.cpp`: desktop test with noise (`g++ -O2 test/test_noise.cpp -o test_noise && ./test_noise`)
+- `libraries.txt`: Wokwi library list (PubSubClient)
+- `index.html`: 3D viewer with Angles, Sensor, Serial and Live tabs
+- `side-by-side.html`: the Wokwi simulation and the viewer on one page (keep it next to `index.html`)
+- `archive/sketch_v1_free_ins.ino`: the first version, without the filter
+- `test/test_kf.cpp`: desktop test (`g++ -O2 test/test_kf.cpp -o test_kf && ./test_kf`)
