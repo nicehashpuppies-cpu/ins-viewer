@@ -1,0 +1,9 @@
+{
+  "name": "NEO-6M GPS",
+  "author": "INS demo",
+  "pins": ["VCC", "GND", "TX", "RX", "", "", "", ""],
+  "controls": [
+    { "id": "signal", "label": "Signal (0 = lost)", "type": "range", "min": 0, "max": 1, "step": 1 },
+    { "id": "error", "label": "Error (% of datasheet)", "type": "range", "min": 0, "max": 400, "step": 50 }
+  ]
+}

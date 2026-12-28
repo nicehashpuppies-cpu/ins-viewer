@@ -1,0 +1,8 @@
+{
+  "name": "Wheel sensor",
+  "author": "INS demo",
+  "pins": ["VCC", "GND", "A", "B", "SIM", "TX", "", "", "", ""],
+  "controls": [
+    { "id": "grip", "label": "Wheel turns (% of true)", "type": "range", "min": 0, "max": 200, "step": 10 }
+  ]
+}

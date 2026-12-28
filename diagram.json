@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "author": "Virtual INS",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "wokwi-esp32-devkit-v1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "board-bmp180", "id": "baro1", "top": -30, "left": 230, "rotate": 180, "attrs": {} },
+    { "type": "wokwi-mpu6050", "id": "imu1", "top": 80, "left": 220, "attrs": {} },
+    { "type": "chip-gps-neo6m", "id": "gps1", "top": 180, "left": 230, "attrs": {} },
+    { "type": "chip-wheel", "id": "wheel1", "top": 300, "left": 230, "attrs": {} }
+  ],
+  "connections": [
+    [ "esp:TX0", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX0", "$serialMonitor:TX", "", [] ],
+    [ "imu1:VCC", "esp:3V3", "red", [] ],
+    [ "imu1:GND", "esp:GND.1", "black", [] ],
+    [ "imu1:SCL", "esp:D22", "gold", [] ],
+    [ "imu1:SDA", "esp:D21", "blue", [] ],
+    [ "baro1:VCC", "esp:3V3", "red", [] ],
+    [ "baro1:GND", "esp:GND.1", "black", [] ],
+    [ "baro1:SCL", "esp:D22", "gold", [] ],
+    [ "baro1:SDA", "esp:D21", "blue", [] ],
+    [ "gps1:VCC", "esp:3V3", "red", [] ],
+    [ "gps1:GND", "esp:GND.1", "black", [] ],
+    [ "gps1:TX", "esp:RX2", "green", [] ],
+    [ "gps1:RX", "esp:TX2", "purple", [] ],
+    [ "wheel1:VCC", "esp:3V3", "red", [] ],
+    [ "wheel1:GND", "esp:GND.1", "black", [] ],
+    [ "wheel1:A", "esp:D32", "orange", [] ],
+    [ "wheel1:B", "esp:D33", "white", [] ],
+    [ "wheel1:SIM", "esp:TX2", "purple", [] ]
+  ],
+  "dependencies": {}
+}
