@@ -29,7 +29,9 @@
 //    noise 1   realistic sensor noise -> free INS drifts, KF holds
 //    vib 0.1   strong vibration, 0.1 g -> KF never sees "still"; wheel and GPS
 //              hold it (add wheel 0 and gps 0 to see it drift)
-//    clear     remove all added errors, noise and vibration
+//    ai 1      shaking mode: a small neural network helps the KF see "still" while
+//              it shakes. Try: vib 0.1, wheel 0, gps 0, then ai 1 (ai 0 = off)
+//    clear     remove all added errors, noise and vibration, and turn the AI off
 // (ax, ay, az are in g; gx, gy, gz are in deg/s. Wokwi's own sliders move in
 // steps of 0.05 g and 1 deg/s, too coarse to act like a sensor bias.)
 //
@@ -37,7 +39,7 @@
 //
 // Files: sketch.ino, ins_kf.h (the navigator and filter), gps.h (reads the GPS
 // text), wheel.h (pulses to speed), bmp180.h (pressure to height), imu_noise.h
-// (sensor noise model), gps-neo6m.chip.* and wheel.chip.* (the simulated GPS
+// (sensor noise model), motion_ai.h (the neural network), gps-neo6m.chip.* and wheel.chip.* (the simulated GPS
 // module and wheel sensor), libraries.txt
 
 #include <Wire.h>
@@ -190,6 +192,7 @@ void runCommand(const char* s) {
     noise.clear();
     gpsOn = wheelOn = baroOn = true;
     spoof = weather = 0;
+    kf.useAi(false);
     Serial.println("Added errors removed");
   } else if (!strcmp(s, "push")) {
     moveStep = 0; moveUp = 100; moveCruise = 0;
@@ -206,6 +209,9 @@ void runCommand(const char* s) {
   } else if (sscanf(s, "baro %f", &val) == 1) {
     baroOn = val > 0;
     Serial.println(baroOn ? "Barometer in use" : "Barometer ignored");
+  } else if (sscanf(s, "ai %f", &val) == 1) {
+    kf.useAi(val > 0);
+    Serial.println(kf.aiOn ? "AI shaking mode on" : "AI off");
   } else if (sscanf(s, "spoof %f", &val) == 1) {
     spoof = val;
     Serial.printf("GPS position faked by %.0f m\n", spoof);
@@ -221,7 +227,7 @@ void runCommand(const char* s) {
     else             errW[axis - 'x'] = val / R2D;
     Serial.printf("Added error on %c%c: %.3f %s\n", kind, axis, val, kind == 'a' ? "g" : "deg/s");
   } else {
-    Serial.println("Commands: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | clear");
+    Serial.println("Commands: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | ai 1 | clear");
   }
 }
 
@@ -333,7 +339,7 @@ void setup() {
 
   Serial.printf("Gravity %.3f m/s^2, start roll %.1f deg, pitch %.1f deg\n",
                 gravity, roll * R2D, pitch * R2D);
-  Serial.println("Navigating! Type a command: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | clear");
+  Serial.println("Navigating! Type a command: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | ai 1 | clear");
 }
 
 void loop() {
@@ -376,10 +382,10 @@ void loop() {
     float freeDist = sqrtf(freeIns.p[0]*freeIns.p[0] + freeIns.p[1]*freeIns.p[1]);
 
     Serial.printf("t=%5.1fs  roll=%6.1f pitch=%6.1f yaw=%6.1f deg  |  x=%8.2f y=%8.2f z=%8.2f m"
-                  "  |  %s  freeINS=%8.2f m  bgz=%5.2f dps  bax=%6.3f"
+                  "  |  %s%s  freeINS=%8.2f m  bgz=%5.2f dps  bax=%6.3f"
                   "  true=%8.2f m  GPS %s  wheel %s  %3.0f Hz  viewer code %s\n",
                   t, roll * R2D, pitch * R2D, yaw * R2D, kf.p[0], kf.p[1], kf.p[2],
-                  kf.still ? "STILL " : "MOVING", freeDist, kf.bg[2] * R2D, kf.ba[0],
+                  kf.still ? "STILL " : "MOVING", kf.aiOn ? " (AI on)" : "", freeDist, kf.bg[2] * R2D, kf.ba[0],
                   trueX, !gpsOn ? "off " : kf.gpsBad ? "BAD " : kf.gpsAge < 1.5f ? "ok  " : "none",
                   !wheelOn ? "off" : kf.wheelBad ? "BAD" : "ok ", rate, runCode);
 

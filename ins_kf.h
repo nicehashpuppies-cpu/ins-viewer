@@ -33,10 +33,17 @@
 // Wheel sensor: forward speed, and a vehicle does not slide sideways or jump.
 //   Works without GPS, and tells "still" from "cruising".
 // Barometer: height.
+//
+// Shaking mode (aiOn, off by default): a small neural network (motion_ai.h) also
+// votes "still", and shaken readings are trusted less. Off, none of it runs.
 
 #pragma once
 #include <math.h>
 #include <string.h>
+#ifndef MOTION_DETECTOR            // the tests can swap in something simpler
+#include "motion_ai.h"
+#define MOTION_DETECTOR MotionAI
+#endif
 
 namespace ins {
 
@@ -150,6 +157,12 @@ struct Filter {
   bool  still      = false;
   float lpA[3] = {0, 0, 0}, lpW[3] = {0, 0, 0};   // smoothed readings
 
+  // Shaking mode
+  bool  aiOn       = false;
+  MOTION_DETECTOR ai;
+  float shakeTrust = 3;        // extra measurement noise per unit of shaking
+  void useAi(bool on) { aiOn = on; aiStill = false; shakeA = shakeW = 0; ai.reset(); }
+
   // GPS. Its position error wanders slowly, so fixes are not independent;
   // gpsPosStd is set above the datasheet value to allow for that.
   float gpsPosStd  = 6.0f;     // m
@@ -196,6 +209,7 @@ struct Filter {
 
   // One IMU sample: a in m/s^2 (specific force), w in rad/s, dt in s
   void step(const float aRaw[3], const float wRaw[3], float dt) {
+    if (aiOn) aiStill = ai.step(restA, restW);
     float a[3], w[3];
     for (int i = 0; i < 3; i++) { a[i] = aRaw[i] - ba[i]; w[i] = wRaw[i] - bg[i]; }
 
@@ -221,6 +235,9 @@ struct Filter {
 
     // 4. Measurement updates while still
     if (still) {
+      // The more it shakes, the less one reading says about tilt and gyro bias
+      float zaruVar = zaruStd * zaruStd, tiltVar = tiltStd * tiltStd;
+      if (aiOn) { zaruVar += shakeTrust * shakeTrust * shakeW; tiltVar += shakeTrust * shakeTrust * shakeA; }
       memset(dx, 0, sizeof dx);
       float h[N];
 
@@ -233,7 +250,7 @@ struct Filter {
       // ZARU: wRaw = bg + dbg
       for (int i = 0; i < 3; i++) {
         memset(h, 0, sizeof h); h[BG + i] = 1;
-        scalarUpdate(h, wRaw[i] - bg[i], zaruStd * zaruStd);
+        scalarUpdate(h, wRaw[i] - bg[i], zaruVar);
       }
 
       // Tilt: aRaw = gb + [gb]x dth + ba + dba,  gb = R^T (0,0,g)
@@ -243,7 +260,7 @@ struct Filter {
         memset(h, 0, sizeof h);
         for (int j = 0; j < 3; j++) h[TH + j] = S[i][j];
         h[BA + i] = 1;
-        scalarUpdate(h, aRaw[i] - (gb[i] + ba[i]), tiltStd * tiltStd);
+        scalarUpdate(h, aRaw[i] - (gb[i] + ba[i]), tiltVar);
       }
 
       inject();
@@ -321,6 +338,9 @@ struct Filter {
   }
 
  private:
+  bool  aiStill = false;
+  float restA[3] = {0, 0, 0}, restW[3] = {0, 0, 0};   // last reading minus what was expected
+  float shakeA = 0, shakeW = 0;                       // how hard it shakes, squared
   float fwdSum = 0, fwdTime = 0;   // forward acceleration since the last wheel speed
 
   bool wheelStopped() const { return wheelAge < 1 && fabsf(wheelSpeed) < 0.1f; }
@@ -359,6 +379,12 @@ struct Filter {
       smooth[i] = lpA[i] - expected;
       jitter[i] = aRaw[i] - lpA[i];
     }
+    if (aiOn) {
+      memcpy(restA, now, sizeof restA); memcpy(restW, w, sizeof restW);
+      float sway[3] = {w[0] - lpW[0], w[1] - lpW[1], w[2] - lpW[2]};
+      shakeA += 0.02f * (len3(jitter) * len3(jitter) - shakeA);
+      shakeW += 0.02f * (len3(sway) * len3(sway) - shakeW);
+    }
     bool noTurn = len3(lpW) < stillGyro && len3(w) < 3 * stillGyro;
     bool fast = noTurn && len3(smooth) < stillAcc && len3(now) < 3 * stillAcc;
     bool slow = noTurn && fabsf(len3(lpA) - g) < steadyAcc && len3(jitter) < jitterAcc;
@@ -370,9 +396,9 @@ struct Filter {
     float speedStd = sqrtf(P[V0][V0] > P[V0+1][V0+1] ? P[V0][V0] : P[V0+1][V0+1]);
     bool moving = wheelAge < 1    ? fabsf(wheelSpeed) > 0.1f
                 : gpsAge   < 1.5f ? gpsSpeed > gpsMoving
-                                  : speed > gpsMoving && speed > 2 * speedStd;
+                                  : speed > gpsMoving && speed > (aiOn ? 1 : 2) * speedStd;
     if (moving) stillCount = steadyCount = 0;
-    still = stillCount >= stillNeed || steadyCount >= steadyNeed;
+    still = stillCount >= stillNeed || steadyCount >= steadyNeed || (aiOn && aiStill && !moving);
   }
 
   // F = I + A dt, A has these non-zero blocks:

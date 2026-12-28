@@ -1,11 +1,11 @@
 # Virtual INS with an error-state Kalman filter, GPS, wheel sensor and barometer (ESP32)
 
-A strapdown inertial navigation system running at 100 Hz on an ESP32, simulated in Wokwi, with a 16-state error-state Kalman filter and a live 3D viewer in the browser.
+A strapdown inertial navigation system running at 100 Hz on an ESP32, simulated in Wokwi, with a 16-state error-state Kalman filter, a small on-board neural network that recognises vibration, and a live 3D viewer in the browser.
 
 - **Simulation:** https://wokwi.com/projects/484083621087672321
 - **Simulation and viewer on one page:** https://nicehashpuppies-cpu.github.io/ins-viewer/side-by-side.html
 - **Live viewer:** `index.html`, online at https://nicehashpuppies-cpu.github.io/ins-viewer/ (source: https://github.com/nicehashpuppies-cpu/ins-viewer). Each run of the simulation picks its own 5-digit code, printed at the end of every line; type it into the viewer to connect. Keep the Wokwi tab visible in its own window, because the browser slows the simulation when it is hidden.
-- **Status (28 Dec 2026):** the Wokwi project matches these files, including the per-run code in `sketch.ino`.
+- **Status (28 Dec 2026):** the Wokwi project matches these files, including the per-run code and the `ai` command in `sketch.ino`.
 
 ## What it does
 
@@ -31,7 +31,8 @@ Start the simulation, wait for "Navigating!", then type a command in the box und
 | `wheel 0` | ignores the wheel sensor (`wheel 1` to use it again) | with `gps 0` and vibration on, the filter now drifts |
 | `baro 0` | ignores the barometer (`baro 1` to use it again) | `z` is no longer corrected |
 | `spoof 100` | fakes the GPS position by 100 m (`spoof 0` to stop) | GPS shows `BAD`, `x` still follows `true` |
-| `clear` | removes all added errors, noise and vibration | |
+| `ai 1` | turns on the neural network (`ai 0`, the default, turns it off) | with `gps 0`, `wheel 0` and `vib 0.1`, the filter now says `STILL` and holds position |
+| `clear` | removes all added errors, noise and vibration, and turns the AI off | |
 
 Click the GPS module while the simulation runs to cut its signal or scale its errors. `true` in the output is the real position along x.
 
@@ -146,7 +147,43 @@ Accelerometer noise is the datasheet's 400 µg/√Hz. Gyro noise is 0.010 °/s/�
 
 The first still detector failed this test: it compared only the size of the acceleration with gravity, with limits tuned for a noise-free sensor, so with noise it never reported "still". Widening its limits stopped the drift but hid the 0.98 m push. The current detector compares the whole acceleration vector with what the filter expects.
 
+## Neural network for shaking (`ai 1`)
+
+Strong vibration without GPS or the wheel sensor was this filter's weak spot: it could not tell "parked but shaking" from "moving", so it drifted. In `ai 1` mode a small neural network helps. It is off by default, and with it off the filter gives exactly the results in the sections above.
+
+- **What it decides:** from the last 1.28 s of accelerometer and gyro readings, whether there is real acceleration or rotation, or only shaking. It answers 25 times a second.
+- **Size:** 5181 weights, 21 KB of flash, 2 KB of RAM. Two convolution layers and two dense layers, in plain C++ (`motion_ai.h`), with no library. Each layer keeps its earlier columns, so an answer takes about 5000 multiplies instead of 35000. The first version recalculated everything and pulled the loop below 100 Hz.
+- **Training:** simulated motion only (`train/train_motion_ai.py`). Shaking near 17 and 31 Hz, the frequencies of the `vib` command, was left out of the training.
+- **Not only the network:** `ai 1` also makes the filter trust a reading less the harder it shakes. Without that, moderate shaking could tip the filter's idea of "level" by 10° or more.
+
+Results with noise on, no GPS and no wheel sensor (`test/test_ai.cpp`, 300 random runs a case, not used for training or tuning). "Lost" means more than 10 m off at the end; the second number is the median error. The middle column swaps the network for a plain 0.25 s average and keeps everything else:
+
+| Case | `ai 0` | Plain average | `ai 1` |
+|---|---|---|---|
+| Parked, `vib 0.1` shaking, 10 min | 100% lost, 195 km | 0% lost, 2 mm | 0% lost, 5 mm |
+| Parked, random shaking, 10 min | 37% lost, 0.04 m | 0.3% lost, 2 mm | 0% lost, 3 mm |
+| Parked, slow rocking, 10 min | 29% lost, 3 mm | 5.7% lost, 3 mm | 0% lost, 3 mm |
+| Drive 23.5 m, random shaking | 37% lost, 0.42 m | 0.7% lost, 0.28 m | 0% lost, 0.16 m |
+| Drive 23.5 m, slow rocking | 32% lost, 1.7 m | 5.7% lost, 0.33 m | 0.3% lost, 0.25 m |
+| 5 stop-and-go drives, random shaking | 45% lost, 7.5 m | 1.7% lost, 0.82 m | 0% lost, 0.38 m |
+| 5 stop-and-go drives, slow rocking | 78% lost, 38 m | 5.7% lost, 0.78 m | 0.3% lost, 0.59 m |
+| Push 0.49 m, random shaking | 62% lost, 80 m | 4.7% lost, 0.04 m | 1.3% lost, 0.02 m |
+| Drive 23.5 m, calm | 0% lost, 0.14 m | 0% lost, 0.27 m | 0% lost, 0.15 m |
+| Start at 0.02 g, `vib 0.1` shaking | 99% lost, 78 m | 87% lost, 54 m | 94% lost, 53 m |
+| Cruise for 60 s, `vib 0.1` shaking | 100% lost, 424 m | 100% lost, 123 m | 100% lost, 119 m |
+
+A plain average already solves the simplest case. The network is worth having because it fails less often and notices real motion sooner, which roughly halves the error on stop-and-go drives with random shaking.
+
+What `ai 1` does worse than `ai 0`:
+
+- A sudden 0.05 g accelerometer error makes it drift (about 830 m in 60 s, against 1 mm).
+- With a faked GPS position, the typical run is as good or better, but the worst of 40 runs is worse: 184 m against 70 m for the 1 km jump, and 226 m against 133 m for the 100 m shift with vibration.
+
+Checked in Wokwi with `gps 0`, `wheel 0`, `ai 1`, `noise 1` and `vib 0.1`: x stayed at 0.00 m while parked. After `drive` it was 0.35 m off (the free INS was 7.5 m off), at 100 Hz.
+
 ## Known limits
+
+- The neural network has only seen simulated motion and has not been tried with a real sensor.
 
 - Without GPS and the wheel sensor, the filter can only correct while the sensor is still.
 - The wheel updates assume a vehicle that does not slide sideways. They would be wrong for a boat, a drone or a skidding car.
@@ -157,7 +194,7 @@ The first still detector failed this test: it compared only the size of the acce
 - The Earth's rotation (about 15 °/hour) and curvature are not modelled.
 - A horizontal accel bias cannot be told apart from a small tilt (about 0.57° per 0.01 g). The filter splits the error between the two, which is the textbook result.
 - Pushes gentler than roughly 0.03 g look like a bias or tilt and are missed.
-- Vibration of about 0.1 g hides the fact that the sensor is still. The wheel sensor shows it, and GPS keeps the error to a few metres; without either, the filter drifts.
+- Vibration of about 0.1 g hides the fact that the sensor is still. The wheel sensor shows it, and GPS keeps the error to a few metres; without either, the filter drifts unless `ai 1` is on.
 - Any reading that stays steady for 3 s with no rotation is accepted as still, even if the filter expected a different tilt. This lets it recover from a wrong tilt, but a push held that steadily would be misread.
 - The noise is simulated. The detector limits have not been checked on a physical MPU-6050.
 
@@ -165,6 +202,9 @@ The first still detector failed this test: it compared only the size of the acce
 
 - `sketch.ino`: hardware access, WiFi/MQTT, main loop
 - `ins_kf.h`: navigator and Kalman filter, plain C++ (runs on the ESP32 and on a PC)
+- `motion_ai.h`: the neural network for `ai 1`, with its weights
+- `train/train_motion_ai.py`: trains the network (Python, PyTorch)
+- `test/test_ai.cpp`: desktop test for `ai 1` (`g++ -O2 test/test_ai.cpp -o test_ai && ./test_ai`)
 - `gps.h`: NMEA reader
 - `gps-neo6m.chip.c`, `gps-neo6m.chip.json`: the simulated GPS module
 - `wheel.h`: wheel pulses to speed
