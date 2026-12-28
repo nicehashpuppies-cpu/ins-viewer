@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual INS live viewer</title>
+<meta name="claude:search" content="An interactive 3D viewer that shows an MPU-6050 motion sensor board rotating as you move roll, pitch and yaw sliders or enter accelerometer and gyroscope readings. You can also paste serial monitor output and play it back as animation. It works like an attitude indicator or IMU visualizer for ESP32 and Arduino projects.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0d1416);--ink:light-dark(#14161a,#e6ecee);--teal:light-dark(#0b5d63,#4fb3ba);--rule:light-dark(#d9dde0,#26343a);--soft:light-dark(#f3f6f7,#132024);--mute:light-dark(#5b6470,#93a2a8)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Libre Caslon Text",Georgia,serif;font-weight:400;line-height:1.05;margin:0}
+button,input,textarea,select{font:inherit;color:inherit}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{max-width:1240px;margin:0 auto;padding:20px 16px 12px;display:flex;flex-wrap:wrap;gap:8px 24px;align-items:baseline;justify-content:space-between;border-bottom:1px solid var(--rule)}
+header h1{font-size:clamp(28px,5vw,44px)}
+header p{margin:0;color:var(--mute);max-width:52ch}
+main{max-width:1240px;margin:0 auto;padding:16px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:900px){main{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}}
+#stage{position:relative;background:var(--soft);border-radius:6px;height:min(58vh,560px);min-height:300px;overflow:hidden;touch-action:none;cursor:grab}
+#stage canvas{display:block;width:100%;height:100%}
+#hud{position:absolute;left:12px;bottom:10px;display:flex;gap:18px;font-variant-numeric:tabular-nums;pointer-events:none}
+#hud div{font-size:13px;color:var(--mute)}
+#hud b{display:block;font-size:26px;font-weight:500;color:var(--ink);font-family:"Libre Caslon Text",Georgia,serif}
+#hpos{position:absolute;left:12px;top:10px;font-size:14px;font-variant-numeric:tabular-nums;pointer-events:none;white-space:pre}
+#hint{position:absolute;right:12px;top:10px;font-size:13px;color:var(--mute);pointer-events:none}
+#reset{position:absolute;right:10px;bottom:10px;min-height:44px;padding:0 14px;border:1px solid var(--rule);background:var(--bg);border-radius:6px;cursor:pointer}
+</style>
+<header>
+  <h1>Virtual INS live viewer</h1>
+  <p>A 3D view of my ESP32 + MPU-6050 inertial navigation system. Open the <a href="https://wokwi.com/projects/484083621087672321" style="color:var(--teal)">Wokwi simulation</a>, then type its code below to watch it move.</p>
+</header>
+<style>
+#codebar{max-width:1240px;margin:0 auto;padding:12px 16px 0;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+#codebar label{font-weight:600}
+#code5{width:6.5em;font-size:22px;letter-spacing:.12em;text-align:center;padding:6px 8px;border:2px solid var(--teal);border-radius:6px;background:var(--bg)}
+#lstatus{flex:1 1 16em}
+</style>
+<div id="codebar">
+  <label for="code5">Code</label>
+  <input id="code5" inputmode="numeric" maxlength="5" autocomplete="off" placeholder="00000">
+  <div id="lstatus" class="note" role="status">Press Play in Wokwi. Each line it prints ends with a 5-digit code: type it here.</div>
+</div>
+<main>
+<section>
+  <div id="stage">
+    <div id="hint">Drag to orbit</div>
+    <div id="hud">
+      <div>Roll<b id="hr">0°</b></div>
+      <div>Pitch<b id="hp">0°</b></div>
+      <div>Yaw<b id="hy">0°</b></div>
+    </div>
+    <div id="hpos" hidden></div>
+    <button id="reset" type="button">Level</button>
+  </div>
+</section>
+
+<style>
+.panel{display:flex;flex-direction:column;gap:14px}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--rule)}
+.tabs button{flex:1;min-height:44px;border:0;background:none;border-bottom:3px solid transparent;cursor:pointer;color:var(--mute);font-weight:500}
+.tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--teal)}
+.pane[hidden]{display:none}
+.pane{display:flex;flex-direction:column;gap:12px}
+.row{display:grid;grid-template-columns:5.5em minmax(0,1fr) 5em;gap:10px;align-items:center}
+.row label{font-size:15px}
+.row input[type=range]{width:100%;accent-color:var(--teal);height:44px}
+.row input[type=number]{width:100%;font-size:16px;padding:8px;border:1px solid var(--rule);border-radius:6px;background:var(--bg);text-align:right}
+.group{font-size:13px;color:var(--mute);margin:6px 0 -4px}
+.note{font-size:14px;color:var(--mute);margin:0}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+.btns button{min-height:44px;padding:0 16px;border:1px solid var(--rule);background:var(--bg);border-radius:6px;cursor:pointer}
+.btns button.go{background:var(--teal);border-color:var(--teal);color:#fff}
+textarea{width:100%;min-height:150px;font:14px/1.45 ui-monospace,Menlo,Consolas,monospace;padding:10px;border:1px solid var(--rule);border-radius:6px;background:var(--bg)}
+pre{background:var(--soft);padding:12px;border-radius:6px;font-size:13px;margin:0}
+#scrub{width:100%;accent-color:var(--teal);height:44px}
+#status{font-size:14px;color:var(--mute);font-variant-numeric:tabular-nums}
+details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--teal);font-weight:500}
+</style>
+<section class="panel">
+  <div class="tabs" role="tablist">
+    <button role="tab" id="t-angles" aria-selected="true" data-p="angles">Angles</button>
+    <button role="tab" id="t-sensor" aria-selected="false" data-p="sensor">Sensor</button>
+    <button role="tab" id="t-serial" aria-selected="false" data-p="serial">Serial</button>
+    <button role="tab" id="t-live" aria-selected="false" data-p="live">Live</button>
+  </div>
+
+  <div class="pane" id="p-angles">
+    <p class="note">Set the attitude directly. Roll turns about the board's X axis, pitch about Y and yaw about Z.</p>
+    <div class="row"><label for="roll">Roll</label><input type="range" id="roll" min="-180" max="180" step="1" value="0"><input type="number" id="roll-n" min="-180" max="180" value="0" aria-label="Roll degrees"></div>
+    <div class="row"><label for="pitch">Pitch</label><input type="range" id="pitch" min="-90" max="90" step="1" value="0"><input type="number" id="pitch-n" min="-90" max="90" value="0" aria-label="Pitch degrees"></div>
+    <div class="row"><label for="yaw">Yaw</label><input type="range" id="yaw" min="-180" max="180" step="1" value="0"><input type="number" id="yaw-n" min="-180" max="180" value="0" aria-label="Yaw degrees"></div>
+  </div>
+
+  <div class="pane" id="p-sensor" hidden>
+    <p class="note">Enter the same values you set on Wokwi's MPU-6050. Roll and pitch come from the accelerometer, blended with the gyro (complementary filter, 98% gyro). Yaw can only come from the gyro, so it drifts while any Z rotation is set, just like a real IMU.</p>
+    <div class="group">Acceleration (g)</div>
+    <div class="row"><label for="ax">X</label><input type="range" id="ax" min="-2" max="2" step="0.01" value="0"><input type="number" id="ax-n" min="-2" max="2" step="0.01" value="0" aria-label="Accel X g"></div>
+    <div class="row"><label for="ay">Y</label><input type="range" id="ay" min="-2" max="2" step="0.01" value="0"><input type="number" id="ay-n" min="-2" max="2" step="0.01" value="0" aria-label="Accel Y g"></div>
+    <div class="row"><label for="az">Z</label><input type="range" id="az" min="-2" max="2" step="0.01" value="1"><input type="number" id="az-n" min="-2" max="2" step="0.01" value="1" aria-label="Accel Z g"></div>
+    <div class="group">Rotation (°/s)</div>
+    <div class="row"><label for="gx">X</label><input type="range" id="gx" min="-250" max="250" step="1" value="0"><input type="number" id="gx-n" min="-250" max="250" value="0" aria-label="Gyro X deg/s"></div>
+    <div class="row"><label for="gy">Y</label><input type="range" id="gy" min="-250" max="250" step="1" value="0"><input type="number" id="gy-n" min="-250" max="250" value="0" aria-label="Gyro Y deg/s"></div>
+    <div class="row"><label for="gz">Z</label><input type="range" id="gz" min="-250" max="250" step="1" value="0"><input type="number" id="gz-n" min="-250" max="250" value="0" aria-label="Gyro Z deg/s"></div>
+    <div class="btns"><button type="button" id="zero-g">Zero rotation</button><button type="button" id="zero-yaw">Reset yaw</button></div>
+  </div>
+
+  <div class="pane" id="p-serial" hidden>
+    <p class="note">Paste the Serial Monitor output of your virtual INS sketch and press Play. Lines like <code>t=1.0s roll=… pitch=… yaw=… | x=… y=… z=… m</code> turn the board and draw the position path below. Other lines are skipped. Unlabelled lines of 3 numbers are read as roll, pitch, yaw. Lines of 6 numbers are read as ax, ay, az, gx, gy, gz.</p>
+    <textarea id="log" spellcheck="false" aria-label="Serial output"></textarea>
+    <p class="note" id="sample-note">The lines above are a sample in your sketch's format: a roll, then a pitch, then a yaw turn, while a small accelerometer bias makes x and y drift.</p>
+    <div id="path-wrap"><div class="group">Position, top-down (x, y)</div><canvas id="path" style="width:100%;height:220px;display:block;background:var(--soft);border-radius:6px;margin-top:8px"></canvas></div>
+    <div class="btns">
+      <button type="button" class="go" id="play">Play</button>
+      <button type="button" id="stop">Stop</button>
+      <button type="button" id="loop" aria-pressed="true">Loop: on</button>
+    </div>
+    <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Playback position">
+    <div id="status">No lines read yet</div>
+    <details>
+      <summary>Or print raw sensor values instead</summary>
+      <pre id="code">// in loop(), after reading the MPU-6050 with Adafruit_MPU6050:
+sensors_event_t a, g, t;
+mpu.getEvent(&amp;a, &amp;g, &amp;t);
+Serial.printf("%.2f,%.2f,%.2f,%.1f,%.1f,%.1f\n",
+  a.acceleration.x, a.acceleration.y, a.acceleration.z,   // m/s²
+  g.gyro.x * 57.2958, g.gyro.y * 57.2958, g.gyro.z * 57.2958); // °/s
+delay(50);</pre>
+      <div class="btns" style="margin-top:8px"><button type="button" id="copy">Copy code</button><span id="copied" class="note" style="align-self:center"></span></div>
+    </details>
+  </div>
+
+  <div class="pane" id="p-live" hidden>
+    <p class="note">Every run of the simulation has its own code, so visitors don't see each other's data. Type the code at the top of this page, then move the MPU-6050 sliders in Wokwi and watch the board here.</p>
+    <div class="row"><label for="broker">Broker</label><input type="text" id="broker" value="wss://broker.hivemq.com:8884/mqtt" style="grid-column:span 2;font-size:16px;padding:8px;border:1px solid var(--rule);border-radius:6px;background:var(--bg)"></div>
+    <div class="btns">
+      <button type="button" class="go" id="connect">Connect</button>
+      <button type="button" id="clear">Clear path</button>
+    </div>
+    <label style="display:flex;gap:10px;align-items:center;min-height:44px"><input type="checkbox" id="showfree" checked style="width:20px;height:20px;accent-color:var(--teal)"> Show the free INS (no filter) as a faint board and a dashed path</label>
+    <div id="kfbox" hidden>
+      <div class="group">Kalman filter</div>
+      <div id="kfstate" style="font-size:22px;font-family:'Libre Caslon Text',Georgia,serif;margin:4px 0"></div>
+      <table style="width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums">
+        <thead><tr><th style="text-align:left;font-weight:500;color:var(--mute)">Bias estimate</th><th style="text-align:right">X</th><th style="text-align:right">Y</th><th style="text-align:right">Z</th></tr></thead>
+        <tbody>
+          <tr><td>Accel, m/s²</td><td id="bax" style="text-align:right"></td><td id="bay" style="text-align:right"></td><td id="baz" style="text-align:right"></td></tr>
+          <tr><td>Gyro, °/s</td><td id="bgx" style="text-align:right"></td><td id="bgy" style="text-align:right"></td><td id="bgz" style="text-align:right"></td></tr>
+        </tbody>
+      </table>
+      <p class="note" id="drift" style="margin-top:8px"></p>
+    </div>
+    <div class="group">Position, top-down (x, y)</div>
+    <canvas id="lpath" style="width:100%;height:220px;display:block;background:var(--soft);border-radius:6px"></canvas>
+  </div>
+</section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const D = Math.PI / 180;
+const st = {mode:'angles', roll:0, pitch:0, yaw:0, ax:0, ay:0, az:1, gx:0, gy:0, gz:0, log:'', loop:true};
+const att = {roll:0, pitch:0, yaw:0};   // what the model shows, degrees
+
+// ---------- sample serial data, in sketch.ino's print format ----------
+const f = (v, w, p) => v.toFixed(p).padStart(w);
+const sample = ['Calibrating - keep still (2 s)...', 'Gravity 9.807 m/s^2, start roll 0.0 deg, pitch 0.0 deg', 'Navigating! Click the MPU-6050 and change its values.'];
+for (let i = 1; i <= 150; i++) {
+  const t = i / 10, ph = Math.min(1, t / 5);
+  const roll = t < 5 ? Math.sin(t / 5 * Math.PI * 2) * 40 : 0;
+  const pitch = t >= 5 && t < 10 ? Math.sin((t - 5) / 5 * Math.PI * 2) * 30 : 0;
+  const yaw = t >= 10 ? (t - 10) / 5 * 120 : 0;
+  const x = 0.5 * 0.0981 * t * t, y = 0.5 * 0.02 * t * t * ph, z = 0;  // a small accel bias makes position drift
+  sample.push(`t=${f(t,5,1)}s  roll=${f(roll,6,1)} pitch=${f(pitch,6,1)} yaw=${f(yaw,6,1)} deg  |  x=${f(x,8,2)} y=${f(y,8,2)} z=${f(z,8,2)} m`);
+}
+$('log').value = sample.join('\n');
+
+// ---------- 3D scene ----------
+const stage = $('stage');
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+stage.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 0.7); sun.position.set(3, 6, 4); scene.add(sun);
+
+const grid = new THREE.GridHelper(8, 16, 0x7d8a90, 0x9aa6ab);
+grid.position.y = -1.2; grid.material.transparent = true; grid.material.opacity = 0.45;
+scene.add(grid);
+
+// sensor frame: X forward-right, Y left, Z up → three: X, -Z, Y
+const frame = new THREE.Group(); frame.rotation.x = -Math.PI/2; scene.add(frame);
+const body = new THREE.Group(); frame.add(body);
+
+const box = (w,h,d,c,x=0,y=0,z=0) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshStandardMaterial({color:c, roughness:0.6, metalness:0.1})); m.position.set(x,y,z); body.add(m); return m; };
+box(2.1, 1.6, 0.08, 0x1f4fa8);                    // blue breakout PCB
+box(0.5, 0.5, 0.1, 0x1a1a1a, 0.15, 0, 0.09);      // MPU chip
+box(0.18, 0.12, 0.06, 0xd8d2c0, -0.55, 0.45, 0.07); // passives
+box(0.18, 0.12, 0.06, 0xd8d2c0, -0.55, -0.45, 0.07);
+box(0.12, 0.12, 0.05, 0xc0392b, 0.75, 0.55, 0.065); // power LED
+for (let i = 0; i < 8; i++) {                     // header pins along one edge
+  box(0.07, 0.07, 0.5, 0xd4af37, -0.92, -0.7 + i*0.2, -0.28);
+  box(0.16, 0.16, 0.1, 0x111111, -0.92, -0.7 + i*0.2, -0.1);
+}
+const dot = new THREE.Mesh(new THREE.CylinderGeometry(0.04,0.04,0.02,16), new THREE.MeshStandardMaterial({color:0xffffff}));
+dot.rotation.x = Math.PI/2; dot.position.set(-0.03, 0.18, 0.145); body.add(dot); // pin-1 mark
+
+const label = (txt, col) => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'); g.fillStyle = col; g.font = '600 80px Inter, sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(txt, 64, 68);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c), depthTest:false}));
+  s.scale.set(0.35, 0.35, 1); return s;
+};
+[[1,0,0,0xd63b2f,'#d63b2f','X'],[0,1,0,0x2e9a4a,'#2e9a4a','Y'],[0,0,1,0x2f6fd6,'#2f6fd6','Z']].forEach(([x,y,z,c,css,t]) => {
+  const dir = new THREE.Vector3(x,y,z);
+  body.add(new THREE.ArrowHelper(dir, new THREE.Vector3(0,0,0), 1.55, c, 0.22, 0.12));
+  const s = label(t, css); s.position.copy(dir.multiplyScalar(1.78)); body.add(s);
+});
+
+// translucent second board: the free INS (no Kalman filter), shown in Live mode
+const ghost = body.clone(true);
+ghost.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.transparent = true; o.material.opacity = 0.22; o.material.depthWrite = false; } });
+ghost.visible = false; frame.add(ghost);
+
+// orbit
+let th = 0.75, ph = 1.05, r = 6.2, drag = null;
+const place = () => { cam.position.set(r*Math.sin(ph)*Math.sin(th), r*Math.cos(ph), r*Math.sin(ph)*Math.cos(th)); cam.lookAt(0,-0.1,0); };
+stage.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; drag = [e.clientX, e.clientY]; stage.setPointerCapture(e.pointerId); stage.style.cursor = 'grabbing'; });
+stage.addEventListener('pointermove', e => { if (!drag) return; th -= (e.clientX - drag[0]) * 0.008; ph = Math.min(2.9, Math.max(0.2, ph - (e.clientY - drag[1]) * 0.008)); drag = [e.clientX, e.clientY]; place(); });
+stage.addEventListener('pointerup', () => { drag = null; stage.style.cursor = ''; });
+stage.addEventListener('wheel', e => { e.preventDefault(); r = Math.min(12, Math.max(3.5, r + e.deltaY * 0.005)); place(); }, {passive:false});
+place();
+
+const sized = new ResizeObserver(() => { const w = stage.clientWidth, h = stage.clientHeight; renderer.setSize(w, h, false); cam.aspect = w/h; cam.updateProjectionMatrix(); });
+sized.observe(stage);
+
+// ---------- controls ----------
+const pair = (id, cb) => {
+  const s = $(id), n = $(id + '-n');
+  const set = v => { v = +v; if (Number.isNaN(v)) return; s.value = v; n.value = v; st[id] = v; cb && cb(); save(); };
+  s.addEventListener('input', () => set(s.value));
+  n.addEventListener('change', () => set(n.value));
+  return set;
+};
+const setters = {};
+['roll','pitch','yaw'].forEach(k => setters[k] = pair(k));
+['ax','ay','az','gx','gy','gz'].forEach(k => setters[k] = pair(k));
+
+document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => show(b.dataset.p)));
+function show(m) {
+  st.mode = m;
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.p === m));
+  ['angles','sensor','serial','live'].forEach(p => $('p-' + p).hidden = p !== m);
+  if (m === 'angles') ['roll','pitch','yaw'].forEach(k => setters[k](Math.round(att[k])));
+  if (m === 'sensor') { fuse.roll = att.roll; fuse.pitch = att.pitch; fuse.yaw = att.yaw; }
+  if (m !== 'serial') stopPlay();
+  if (m !== 'live' && typeof ghost !== 'undefined') ghost.visible = false;
+  save();
+}
+
+$('reset').addEventListener('click', () => {
+  stopPlay();
+  att.roll = att.pitch = att.yaw = 0;
+  fuse.roll = fuse.pitch = fuse.yaw = 0;
+  ['roll','pitch','yaw','ax','ay','gx','gy','gz'].forEach(k => setters[k](0)); setters.az(1);
+});
+$('zero-g').addEventListener('click', () => ['gx','gy','gz'].forEach(k => setters[k](0)));
+$('zero-yaw').addEventListener('click', () => { fuse.yaw = 0; });
+
+// ---------- sensor fusion ----------
+const fuse = {roll:0, pitch:0, yaw:0};
+const accAngles = (ax, ay, az) => ({ roll: Math.atan2(ay, az) / D, pitch: Math.atan2(-ax, Math.hypot(ay, az)) / D });
+const wrap = a => ((a + 540) % 360) - 180;
+function stepFusion(ax, ay, az, gx, gy, gz, dt) {
+  const acc = accAngles(ax, ay, az), k = 0.98;
+  const blend = (g, a) => { let d = wrap(a - g); return wrap(g + (1 - k) * d); };
+  fuse.roll  = blend(fuse.roll  + gx * dt, acc.roll);
+  fuse.pitch = blend(fuse.pitch + gy * dt, acc.pitch);
+  fuse.yaw   = wrap(fuse.yaw + gz * dt);
+}
+
+// ---------- serial playback ----------
+let rows = [], idx = 0, playing = false, acc = 0;
+function parse() {
+  rows = [];
+  for (const line of $('log').value.split(/\r?\n/)) {
+    const lab = k => { const m = line.match(new RegExp('(?:^|[^a-z])' + k + '\\s*[=:]\\s*(-?\\d+(?:\\.\\d+)?)', 'i')); return m ? +m[1] : null; };
+    const R = lab('roll'), P = lab('pitch'), Y = lab('yaw');
+    if (R !== null && P !== null && Y !== null) { rows.push({k:3, roll:R, pitch:P, yaw:Y, t:lab('t'), x:lab('x'), y:lab('y'), z:lab('z')}); continue; }
+    if (/[a-df-z]/i.test(line)) continue;   // text lines like "Calibrating..." are skipped
+    const n = (line.match(/-?\d+(?:\.\d+)?(?:e-?\d+)?/gi) || []).map(Number);
+    if (n.length >= 6) {
+      let [ax, ay, az, gx, gy, gz] = n;
+      if (Math.hypot(ax, ay, az) > 4) { ax /= 9.80665; ay /= 9.80665; az /= 9.80665; } // m/s² → g
+      rows.push({k:6, ax, ay, az, gx, gy, gz});
+    } else if (n.length >= 3) rows.push({k:3, roll:n[0], pitch:n[1], yaw:n[2]});
+  }
+  $('scrub').max = Math.max(0, rows.length - 1);
+  const six = rows.filter(r => r.k === 6).length;
+  $('status').textContent = rows.length ? `${rows.length} lines read (${rows.length - six} angle, ${six} sensor)` : 'No lines with 3 or more numbers found';
+  drawPath(Math.min(idx, rows.length - 1));
+}
+function apply(i, dt) {
+  const r = rows[i]; if (!r) return;
+  if (r.k === 3) { att.roll = r.roll; att.pitch = r.pitch; att.yaw = r.yaw; }
+  else { stepFusion(r.ax, r.ay, r.az, r.gx, r.gy, r.gz, dt); Object.assign(att, fuse); }
+  $('scrub').value = i;
+  $('status').textContent = `Line ${i + 1} of ${rows.length}` + (r.t !== null && r.t !== undefined ? `  ·  t = ${r.t.toFixed(1)} s` : '');
+  const hasPos = r.x !== null && r.x !== undefined;
+  $('hpos').hidden = !hasPos;
+  if (hasPos) $('hpos').textContent = `x ${r.x.toFixed(2)}   y ${r.y.toFixed(2)}   z ${(r.z ?? 0).toFixed(2)} m`;
+  drawPath(i);
+}
+
+// top-down path of x, y position
+const pc = $('path');
+function drawPath(upto) {
+  $('path-wrap').hidden = !rows.some(r => r.x !== null && r.x !== undefined);
+  plot(pc, rows, upto);
+}
+function plot(pc, rows, upto) {
+  const pts = rows.slice(0, upto + 1).filter(r => r.x !== null && r.x !== undefined);
+  const w = pc.clientWidth, h = pc.clientHeight; if (!w) return;
+  const dpr = Math.min(devicePixelRatio, 2); pc.width = w * dpr; pc.height = h * dpr;
+  const g = pc.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const cs = getComputedStyle(document.body), ink = cs.color, mute = getComputedStyle($('status')).color;
+  const all = rows.filter(r => r.x !== null && r.x !== undefined);
+  const fpts = $('showfree') && !$('showfree').checked ? [] : rows.slice(0, upto + 1).filter(r => typeof r.fx === 'number');
+  let m = 0.5; all.forEach(r => { m = Math.max(m, Math.abs(r.x), Math.abs(r.y)); });
+  fpts.forEach(r => { m = Math.max(m, Math.abs(r.fx), Math.abs(r.fy)); });
+  const s = (Math.min(w, h) / 2 - 22) / m, cx = w / 2, cy = h / 2;
+  g.strokeStyle = mute; g.globalAlpha = 0.35; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, cy); g.lineTo(w, cy); g.moveTo(cx, 0); g.lineTo(cx, h); g.stroke();
+  g.globalAlpha = 1; g.fillStyle = mute; g.font = '12px Inter, sans-serif';
+  g.fillText(`+x (${m.toFixed(1)} m)`, w - 78, cy - 6); g.fillText('+y', cx + 6, 14);
+  if (fpts.length) {
+    g.strokeStyle = mute; g.lineWidth = 1.5; g.setLineDash([5, 4]);
+    g.beginPath(); fpts.forEach((r, k) => { const X = cx + r.fx * s, Y = cy - r.fy * s; k ? g.lineTo(X, Y) : g.moveTo(X, Y); }); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = mute; g.fillText('dashed: free INS   solid: Kalman filter', 8, h - 8);
+  }
+  g.strokeStyle = getComputedStyle($('play')).backgroundColor; g.lineWidth = 2.5;
+  g.beginPath(); pts.forEach((r, k) => { const X = cx + r.x * s, Y = cy - r.y * s; k ? g.lineTo(X, Y) : g.moveTo(X, Y); }); g.stroke();
+  const p = pts[pts.length - 1];
+  if (p) { g.fillStyle = ink; g.beginPath(); g.arc(cx + p.x * s, cy - p.y * s, 5, 0, Math.PI * 2); g.fill(); }
+}
+const pathObs = new ResizeObserver(() => drawPath(idx)); pathObs.observe(pc);
+const lpathObs = new ResizeObserver(() => plot($('lpath'), live, live.length - 1)); lpathObs.observe($('lpath'));
+function stopPlay() { playing = false; $('play').textContent = 'Play'; }
+$('play').addEventListener('click', () => {
+  if (playing) { stopPlay(); return; }
+  parse(); if (!rows.length) return;
+  if (idx >= rows.length - 1) idx = 0;
+  if (idx === 0) { fuse.roll = fuse.pitch = fuse.yaw = 0; }
+  playing = true; $('play').textContent = 'Pause';
+});
+$('stop').addEventListener('click', () => { stopPlay(); idx = 0; fuse.roll = fuse.pitch = fuse.yaw = 0; apply(0, 0); });
+$('loop').addEventListener('click', e => { st.loop = !st.loop; e.target.textContent = 'Loop: ' + (st.loop ? 'on' : 'off'); e.target.setAttribute('aria-pressed', st.loop); save(); });
+$('scrub').addEventListener('input', e => { stopPlay(); if (!rows.length) parse(); idx = +e.target.value; apply(idx, 0.05); });
+$('log').addEventListener('input', () => { $('sample-note').hidden = true; st.log = $('log').value; idx = 0; parse(); save(); });
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('code').textContent); $('copied').textContent = 'Copied'; }
+  catch { $('copied').textContent = 'Select the code and copy it by hand'; }
+});
+
+// ---------- live MQTT ----------
+const live = []; let client = null, msgs = 0, lastMsg = 0;
+function setLive(text) { $('lstatus').textContent = text; }
+$('connect').addEventListener('click', () => {
+  if (client) { client.end(true); client = null; $('connect').textContent = 'Connect'; setLive('Disconnected'); return; }
+  if (!window.mqtt) { setLive('The MQTT library did not load. Check your connection and reload.'); return; }
+  const code = $('code5').value.trim();
+  if (!/^\d{5}$/.test(code)) { setLive('Type the 5-digit code at the end of each line in Wokwi.'); $('code5').focus(); return; }
+  const topic = `maurice-ins-484083/${code}/state`;
+  msgs = 0; live.length = 0;
+  setLive('Connecting…');
+  client = mqtt.connect($('broker').value.trim(), { clientId: 'ins-viewer-' + Math.random().toString(16).slice(2, 8), reconnectPeriod: 3000, connectTimeout: 8000 });
+  $('connect').textContent = 'Disconnect';
+  client.on('connect', () => { client.subscribe(topic); setLive(`Connected. Waiting for simulation ${code}…`); });
+  client.on('reconnect', () => setLive('Reconnecting…'));
+  client.on('error', e => setLive('Error: ' + e.message));
+  client.on('message', (_, buf) => {
+    let d; try { d = JSON.parse(buf.toString()); } catch { return; }
+    if (!d || typeof d !== 'object') return;
+    const n = k => (typeof d[k] === 'number' && isFinite(d[k])) ? d[k] : 0;
+    const r = { t: n('t'), roll: n('roll'), pitch: n('pitch'), yaw: n('yaw'), x: n('x'), y: n('y'), z: n('z') };
+    const hasKf = 'still' in d;
+    if (hasKf) { r.fx = n('fx'); r.fy = n('fy'); }
+    msgs++; lastMsg = performance.now();
+    if (hasKf) {
+      $('kfbox').hidden = false;
+      $('kfstate').textContent = d.still ? 'Still: correcting drift, learning biases' : 'Moving';
+      ['bax','bay','baz'].forEach(k => $(k).textContent = n(k).toFixed(4));
+      ['bgx','bgy','bgz'].forEach(k => $(k).textContent = n(k).toFixed(3));
+      const fd = Math.hypot(n('fx') - r.x, n('fy') - r.y);
+      $('drift').textContent = `The free INS is ${fd.toFixed(2)} m from the filtered position. Its yaw is ${n('fyaw').toFixed(1)}° against the filter's ${r.yaw.toFixed(1)}°.`;
+      if (st.mode === 'live' && $('showfree').checked) {
+        ghost.visible = true;
+        ghost.rotation.set(n('froll') * D, n('fpitch') * D, n('fyaw') * D, 'ZYX');
+      } else ghost.visible = false;
+    }
+    if (st.mode === 'live') {
+      att.roll = r.roll; att.pitch = r.pitch; att.yaw = r.yaw;
+      $('hpos').hidden = false;
+      $('hpos').textContent = `x ${r.x.toFixed(2)}   y ${r.y.toFixed(2)}   z ${r.z.toFixed(2)} m`;
+    }
+    if (live.length && r.t < live[live.length - 1].t - 1) live.length = 0;   // simulation restarted: new path
+    live.push(r); if (live.length > 3000) live.shift();
+    plot($('lpath'), live, live.length - 1);
+    setLive(`Live  ·  t = ${r.t.toFixed(1)} s  ·  ${msgs} messages`);
+  });
+});
+$('code5').addEventListener('input', e => {      // connects by itself once 5 digits are in
+  e.target.value = e.target.value.replace(/\D/g, '');
+  if (client) $('connect').click();
+  if (e.target.value.length === 5) { show('live'); $('connect').click(); }
+});
+$('clear').addEventListener('click', () => { live.length = 0; plot($('lpath'), live, -1); });
+$('showfree').addEventListener('change', e => { if (!e.target.checked) ghost.visible = false; plot($('lpath'), live, live.length - 1); });
+setInterval(() => { if (client && msgs && performance.now() - lastMsg > 3000) setLive('No data for 3 s. Is the simulation still running and visible? If you restarted it, type its new code.'); }, 1000);
+
+// ---------- loop ----------
+let last = performance.now();
+function frameTick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (st.mode === 'angles') { att.roll = st.roll; att.pitch = st.pitch; att.yaw = st.yaw; }
+  else if (st.mode === 'sensor') { stepFusion(st.ax, st.ay, st.az, st.gx, st.gy, st.gz, dt); Object.assign(att, fuse); }
+  else if (playing) {
+    acc += dt;
+    while (acc >= 0.05 && playing) {      // 20 lines per second
+      acc -= 0.05; apply(idx, 0.05); idx++;
+      if (idx >= rows.length) { if (st.loop) { idx = 0; fuse.roll = fuse.pitch = fuse.yaw = 0; } else { idx = rows.length - 1; stopPlay(); } }
+    }
+  }
+  body.rotation.set(att.roll * D, att.pitch * D, att.yaw * D, 'ZYX');
+  $('hr').textContent = Math.round(att.roll) + '°';
+  $('hp').textContent = Math.round(att.pitch) + '°';
+  $('hy').textContent = Math.round(att.yaw) + '°';
+  renderer.render(scene, cam);
+  requestAnimationFrame(frameTick);
+}
+
+// ---------- keep state across reloads ----------
+function save() { window.claude?.hot?.snapshot(() => st); }
+function start(d) {
+  if (d && d.mode) {
+    Object.assign(st, d);
+    ['roll','pitch','yaw','ax','ay','az','gx','gy','gz'].forEach(k => { $(k).value = st[k]; $(k + '-n').value = st[k]; });
+    if (st.log) { $('log').value = st.log; $('sample-note').hidden = true; }
+    $('loop').textContent = 'Loop: ' + (st.loop ? 'on' : 'off');
+    att.roll = st.roll; att.pitch = st.pitch; att.yaw = st.yaw;
+    show(st.mode);
+  } else { show('live'); $('code5').focus(); }   // open on the Live tab, ready for the code
+  parse();
+  requestAnimationFrame(frameTick);
+}
+window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+}
+</script>
+</body>
+</html>
