@@ -1,0 +1,147 @@
+// gps_ai.h - A small neural network that judges the GPS once a second
+//
+// It looks at the last 8 seconds of 18 clues (signal strength, receiver gain and
+// noise, how far the GPS is from what the filter expects, ...) and answers:
+//   jam    is someone drowning out the satellites?
+//   fake   is the position wrong on purpose (spoofed)?
+//   posErr, velErr   how large is the GPS error likely to be, in m and m/s?
+// GpsGuard then acts on it: a fake is ignored, and any other fix is trusted as much
+// as its likely error deserves.
+//
+// @COUNT@ numbers, trained on simulated drives only by train/train_gps_ai.py.
+// Layers: 8 x 18 in -> 24 -> 16 -> 4. Plain C++ with no Arduino calls.
+
+#pragma once
+#include <math.h>
+#include <string.h>
+#include "gps.h"
+#include "ins_kf.h"
+
+namespace gps_net {
+@WEIGHTS@
+}
+
+struct GpsGuard {
+  static const int CLUES = 18, SECONDS = 8;
+
+  float jam = 0, fake = 0;                 // chances, 0 to 1
+  float posErr = 2, velErr = 0.1f;         // likely error per axis, m and m/s
+  bool  jammed = false, faked = false;     // the verdict, steadied over a few seconds
+  bool  used = false;                      // was the last fix used?
+
+  // Call once a second, when gps.report turns true. `age` is how long ago the
+  // position was true, in seconds (from the PPS pulse)
+  void step(const Gps& gps, ins::Filter& kf, float age) {
+    float pos[3] = {0, 0, 0};
+    bool fix = gps.fixOk && gps.haveOrigin();
+    if (fix) gps.toLocal(pos);
+    kf.keepCruise = act;
+    look(gps, kf, age, fix, pos);
+    think();
+    // Two seconds in a row to raise the alarm, three to end it
+    settle(jam > 0.6f, jam < 0.4f, jammed, jamRun);
+    settle(fake > 0.6f, fake < 0.4f, faked, fakeRun);
+    used = false;
+    if (fix && act && !faked && fake < 0.5f) {
+      float ps = clamp(2.8f * posErr, 3, 200), vs = clamp(1.5f * velErr, 0.1f, 10);
+      used = kf.updateGps(pos, gps.ve, gps.vn, age, ps, vs);
+      refused = used ? 0 : refused + 1;
+      if (refused >= 4 && fake < 0.3f && !jammed) {      // good signal, wrong filter
+        kf.doubtSelf(pos, gps.ve, gps.vn, age);
+        used = kf.updateGps(pos, gps.ve, gps.vn, age, ps, vs); refused = 0;
+      }
+    } else refused = 0;
+    // learn what this receiver looks like when all is well
+    if (gps.seen > 0 && (seconds < 5 || (!jammed && !faked && jam < 0.3f && fake < 0.3f))) {
+      float k = seconds < 5 ? 1.0f / (seconds + 1) : 0.01f;
+      if (gps.agc > 1.05f * usualGain) k = 0.3f;        // better than ever: the start was not normal
+      if (usualGain == 0) { usualGain = gps.agc; usualNoise = gps.noise; }     // first report
+      usualGain += k * (gps.agc - usualGain); usualNoise += k * (gps.noise - usualNoise);
+      usualCn0  += k * (gps.cn0 - usualCn0);
+      seconds++;
+    }
+  }
+
+  float clue[SECONDS][CLUES] = {};         // newest last
+  bool  act = true;                        // off = only watch (used for training)
+
+ private:
+  int   seconds = 0, jamRun = 0, fakeRun = 0, refused = 0;
+  float usualGain = 0, usualNoise = 0, usualCn0 = 0;
+  float lastPos[2] = {0, 0}, lastV[2] = {0, 0};
+  bool  lastFix = false;
+
+  static float clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
+  static float squash(float x) { return logf(1 + fabsf(x)); }
+  static void settle(bool yes, bool no, bool& state, int& run) {
+    if (state ? no : yes) run++; else run = 0;
+    if (run >= (state ? 3 : 2)) { state = !state; run = 0; }
+  }
+
+  void look(const Gps& gps, const ins::Filter& kf, float age, bool fix, const float pos[3]) {
+    memmove(clue[0], clue[1], sizeof(float) * CLUES * (SECONDS - 1));
+    float* c = clue[SECONDS - 1];
+    for (int i = 0; i < CLUES; i++) c[i] = 0;
+    c[0] = fix;
+    c[1] = gps.used / 10.0f;
+    c[2] = clamp(gps.hdop, 0, 5) / 3;
+    c[3] = gps.seen ? (gps.cn0 - 40) / 10 : -2.5f;
+    c[4] = gps.cn0Spread / 5;
+    if (seconds > 0) {
+      c[5] = gps.seen ? clamp((gps.cn0 - usualCn0) / 8, -3, 3) : -3;
+      if (usualGain > 0 && usualNoise > 0 && gps.noise > 0) {
+        c[6] = clamp((gps.agc / usualGain - 1) * 5, -4, 4);
+        c[7] = clamp(logf(gps.noise / usualNoise) * 2, -4, 4);
+      }
+    }
+    c[8] = gps.cw / 128;
+    float ps = kf.posStd(), vs = kf.velStd();
+    c[14] = logf(ps + 0.1f) / 2;
+    c[15] = logf(vs + 0.01f) / 2;
+    c[16] = kf.speedKnown();
+    c[17] = faked;                                                      // the verdict so far
+    if (fix) {
+      float p[3], v[3]; kf.past(age, p, v);
+      float gap[2] = {pos[0] - p[0], pos[1] - p[1]}, dv = hypotf(gps.ve - v[0], gps.vn - v[1]);
+      float d = hypotf(gap[0], gap[1]);
+      c[9]  = squash(d / 2) / 2;                                        // off by this much
+      c[10] = squash(d / sqrtf(ps * ps + 9)) ;                          //   compared with what is normal
+      c[11] = squash(dv * 5) / 2;
+      c[12] = squash(dv / sqrtf(vs * vs + 0.02f));
+      if (lastFix)                                                      // does it move as fast as it says?
+        c[13] = squash(2 * hypotf(pos[0] - lastPos[0] - 0.5f * (gps.ve + lastV[0]),
+                                  pos[1] - lastPos[1] - 0.5f * (gps.vn + lastV[1])));
+      for (int i = 0; i < 2; i++) { lastPos[i] = pos[i]; }
+      lastV[0] = gps.ve; lastV[1] = gps.vn;
+    }
+    lastFix = fix;
+  }
+
+  template <int IN, int OUT>
+  static void layer(const float* in, const float (&w)[IN * OUT], const float (&b)[OUT], float* out, bool relu) {
+    for (int o = 0; o < OUT; o++) {
+      float s = b[o];
+      for (int i = 0; i < IN; i++) s += w[o * IN + i] * in[i];
+      out[o] = relu && s < 0 ? 0 : s;
+    }
+  }
+#ifdef GPS_RULES      // simple hand-written rules instead, as a yardstick for the tests
+  void think() {
+    const float* c = clue[SECONDS - 1];
+    jam  = c[6] < -0.4f && c[7] > 0.3f;                  // gain down 8%, noise up 16%
+    fake = c[0] > 0 && (c[10] > 1.8f || c[12] > 2.2f);   // 5 or 8 times further off than expected
+    posErr = 2.1f; velErr = 0.1f;
+  }
+#else
+  void think() {
+    float a[24], b[16], o[4];
+    layer<CLUES * SECONDS, 24>(clue[0], gps_net::w1, gps_net::b1, a, true);
+    layer<24, 16>(a, gps_net::w2, gps_net::b2, b, true);
+    layer<16, 4>(b, gps_net::w3, gps_net::b3, o, false);
+    jam  = 1 / (1 + expf(-o[0]));
+    fake = 1 / (1 + expf(-o[1]));
+    posErr = expf(clamp(o[2], -2, 6));
+    velErr = expf(clamp(o[3], -5, 3));
+  }
+#endif
+};
