@@ -5,7 +5,7 @@ A strapdown inertial navigation system running at 100 Hz on an ESP32, simulated 
 - **Simulation:** https://wokwi.com/projects/484083621087672321
 - **Simulation and viewer on one page:** https://nicehashpuppies-cpu.github.io/ins-viewer/side-by-side.html
 - **Live viewer:** `index.html`, online at https://nicehashpuppies-cpu.github.io/ins-viewer/ (source: https://github.com/nicehashpuppies-cpu/ins-viewer). Each run of the simulation picks its own 5-digit code, printed at the end of every line; type it into the viewer to connect. Keep the Wokwi tab visible in its own window, because the browser slows the simulation when it is hidden.
-- **Status (28 Dec 2026):** the Wokwi project matches these files, including the per-run code and the `ai` command in `sketch.ino`.
+- **Status (30 Dec 2026):** these files include the network that judges the GPS (`gps_ai.h`). It has run in Wokwi.
 
 ## What it does
 
@@ -30,7 +30,10 @@ Start the simulation, wait for "Navigating!", then type a command in the box und
 | `gps 0` | ignores the GPS (`gps 1` to use it again) | the wheel sensor still holds it |
 | `wheel 0` | ignores the wheel sensor (`wheel 1` to use it again) | with `gps 0` and vibration on, the filter now drifts |
 | `baro 0` | ignores the barometer (`baro 1` to use it again) | `z` is no longer corrected |
-| `spoof 100` | fakes the GPS position by 100 m (`spoof 0` to stop) | GPS shows `BAD`, `x` still follows `true` |
+| `spoof 100` | fakes the GPS position by 100 m (`spoof 0` to stop) | GPS shows `FAKE`, `x` still follows `true` |
+| `jam 18` | jams the GPS, 18 dB over the noise (`jam 0` to stop) | GPS shows `JAM`, its likely error grows, `x` still follows `true` |
+| `block 80` | blocks 80% of the sky, as between tall buildings (100 = tunnel, 0 = open) | the likely error grows, but no jamming alarm |
+| `gpsai 0` | turns off the network that judges the GPS (`gpsai 1` = on, the default) | GPS shows `BAD` or `ok` as before |
 | `ai 1` | turns on the neural network (`ai 0`, the default, turns it off) | with `gps 0`, `wheel 0` and `vib 0.1`, the filter now says `STILL` and holds position |
 | `clear` | removes all added errors, noise and vibration, and turns the AI off | |
 
@@ -181,6 +184,58 @@ What `ai 1` does worse than `ai 0`:
 
 Checked in Wokwi with `gps 0`, `wheel 0`, `ai 1`, `noise 1` and `vib 0.1`: x stayed at 0.00 m while parked. After `drive` it was 0.35 m off (the free INS was 7.5 m off), at 100 Hz.
 
+## Neural network for the GPS
+
+A second small network (3948 numbers, `gps_ai.h`) judges the GPS once a second. It is on by default; `gpsai 0` turns it off, and the desktop tests above then give exactly the same results as before.
+
+**What it looks at:** the last 8 seconds of 18 clues, among them signal strength and its spread, number of satellites, receiver gain and noise (from u-blox's MON-HW message), and how far the GPS is from what the filter expects.
+
+**What it decides, and what the filter does with it:**
+
+| Answer | Action |
+|---|---|
+| How large is the GPS error likely to be? | trusts each fix as much as that error deserves |
+| Is the GPS being jammed? | raises an alert after two seconds in a row, and trusts it less |
+| Is the signal fake (spoofed)? | raises an alert and ignores the GPS until it looks real for three seconds |
+
+The network does not calculate the position; the Kalman filter still does.
+
+**Timing:** a GPS position arrives up to 0.5 s after the moment it belongs to. The module's PPS pin (wired to D34) marks that moment, and the filter compares each fix with where it was then. The position printed is brought up to the millisecond it is printed. That is about *when*, not how exact: the position is still off by metres with a plain GPS.
+
+### Results (`test/test_gps_ai.cpp`, 200 random runs a case, 10 m/s on a winding road, sensor noise on)
+
+Horizontal error in m over the whole drive: typical run / worst 1 in 20. "Before" is the filter with its fixed checks.
+
+| Case | Before, wheel sensor on | With network, wheel sensor on | Before, no wheel sensor | With network, no wheel sensor |
+|---|---|---|---|---|
+| No trouble | 2.0 / 3.6 | 1.4 / 2.8 | 2.2 / 3.5 | 1.4 / 2.6 |
+| Parked, shaking, no trouble | 0.2 / 0.5 | 0.2 / 0.4 | 1.5 / 2.9 | 1.5 / 2.9 |
+| Weak jammer (12 dB), 40 s | 2.2 / 3.8 | 1.6 / 3.0 | 2.3 / 3.7 | 1.6 / 3.0 |
+| Medium jammer (18 dB), 40 s | 2.5 / 4.4 | 1.6 / 3.1 | 2.7 / 4.9 | 2.0 / 3.8 |
+| Strong jammer (30 dB), 30 s | 2.8 / 4.3 | 1.5 / 2.8 | 10.6 / 21 | 5.2 / 9.3 |
+| Street with reflections, 40 s | 3.7 / 17.4 | 1.7 / 3.4 | 7.2 / 203 | 3.1 / 5.5 |
+| Tunnel, 30 s | 3.4 / 5.0 | 1.6 / 2.8 | 7.1 / 11.3 | 5.3 / 9.6 |
+| Fake jumps 100 m, 40 s | 3.5 / 5.0 | 1.8 / 3.2 | 25 / 131 | 13.1 / 25 |
+| Fake jumps 1 km, 60 s | 6.0 / 9.2 | 2.4 / 5.0 | 187 / 264 | 47 / 93 |
+| Fake creeps 2 m/s, 50 s | 2.5 / 4.3 | 2.0 / 3.7 | 8.1 / 12.2 | 23 / 45 |
+| Clever fake creeps 2 m/s, 50 s | 4.5 / 6.6 | 2.2 / 4.6 | 59 / 61 | 42 / 47 |
+| Clever fake creeps 0.7 m/s, 60 s | 17.2 / 19.1 | 12.5 / 16.6 | 21 / 23 | 23 / 168 |
+
+- **Jamming:** noticed in every jammed run of the table, 2 to 3 s after it starts, and also when the jammer was already on at power-up (error 2.0 m against 4.4 m, with the wheel sensor). In 1000 drives with random trouble it was flagged 96.7% of the jammed time.
+- **False alarms:** none in 26 hours of driving without trouble. In the 1000 random drives, no false jamming alarm; a real signal was called fake 0.5% of the time.
+- **Against simple rules:** with a few hand-written rules instead of the network (`-DGPS_RULES`), on 500 random drives, the worst 1 in 20 was 189 m instead of 37 m, and real signals were called fake 5.3% of the time.
+- **A different receiver:** with half the gain and noise change and other normal levels than in training, results stayed about the same.
+- **In Wokwi** (`noise 1`, `drive`, `jam 18`, then `spoof 100`): both attacks were flagged, both alerts ended by themselves, and the position was never more than 0.18 m off, at 100 Hz.
+
+### Limits
+
+- **Simulation only.** Training and tests use simulated drives. How a jammer or a fake changes the signal is assumed, in line with published descriptions, but not measured. A real NEO-6M has not been tried.
+- **A slow, clever fake can win.** One that creeps at 0.7 m/s and also fakes the speed is caught late with the wheel sensor (typical error 12 m) and in under half the runs without it.
+- **Without a wheel sensor, ignoring the GPS costs accuracy.** The motion sensor alone drifts by tens of metres in under a minute. When only the position is faked and the reported speed is true, the old filter does better (8 m against 23 m), because it keeps using the speed.
+- **It protects the position, it does not defeat a jammer.** While the GPS is gone, the position rests on the wheel and motion sensors.
+- MON-HW is read in the u-blox 6 layout. Newer modules use another one.
+- The simulated wheel sensor only works up to about 6 m/s in Wokwi; the desktop tests run it faster.
+
 ## Known limits
 
 - The neural network has only seen simulated motion and has not been tried with a real sensor.
@@ -205,7 +260,10 @@ Checked in Wokwi with `gps 0`, `wheel 0`, `ai 1`, `noise 1` and `vib 0.1`: x sta
 - `motion_ai.h`: the neural network for `ai 1`, with its weights
 - `train/train_motion_ai.py`: trains the network (Python, PyTorch)
 - `test/test_ai.cpp`: desktop test for `ai 1` (`g++ -O2 test/test_ai.cpp -o test_ai && ./test_ai`)
-- `gps.h`: NMEA reader
+- `gps.h`: reads the GPS's NMEA text and u-blox's MON-HW message
+- `gps_ai.h`: the network that judges the GPS
+- `train/train_gps_ai.py`, `train/make_drives.cpp`, `train/gps_ai.h.in`: train it and write `gps_ai.h`
+- `test/gps_world.h`, `test/test_gps_ai.cpp`: simulated drives and the test for it (`g++ -O2 -w -Itest/mock test/test_gps_ai.cpp -o test_gps_ai && ./test_gps_ai`)
 - `gps-neo6m.chip.c`, `gps-neo6m.chip.json`: the simulated GPS module
 - `wheel.h`: wheel pulses to speed
 - `wheel.chip.c`, `wheel.chip.json`: the simulated wheel sensor

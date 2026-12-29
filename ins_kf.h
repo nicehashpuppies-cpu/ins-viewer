@@ -175,6 +175,7 @@ struct Filter {
   float gpsSpeed   = 0;
   float gpsAge     = 1e6f;     // s since the last accepted fix
   int   gpsBad     = 0;        // fixes ignored in a row
+  bool  keepCruise = false;    // see detectStill; on when the GPS network is on
 
   float wheelStd    = 0.05f;   // m/s
   float slideStd    = 0.1f;    // sideways and vertical speed of a vehicle, m/s
@@ -232,6 +233,8 @@ struct Filter {
     fwdSum += (a[0] - g * 2 * (q[1]*q[3] - q[0]*q[2])) * dt;   // forward, gravity removed
     fwdTime += dt;
     detectStill(R, aRaw, w);
+    trailAt = (trailAt + 1) & (KEEP - 1);
+    for (int i = 0; i < 3; i++) { trail[trailAt][i] = p[i] - fixP[i]; trail[trailAt][3 + i] = v[i] - fixV[i]; }
 
     // 4. Measurement updates while still
     if (still) {
@@ -278,8 +281,52 @@ struct Filter {
     if (still && !wheelStopped() && ve*ve + vn*vn > gpsMoving * gpsMoving && dv2 < gpsNewSpeed * gpsNewSpeed) {
       P[V0][V0] += dv2; P[V0 + 1][V0 + 1] += dv2;
     }
-    if (tooFar(P0, pos[0], pos[1], p, gpsPosStd, gpsPosGate) ||
-        tooFar(V0, ve, vn, v, gpsVelStd, gpsVelGate)) { gpsBad++; return false; }
+    return useFix(pos, ve, vn, p, v, gpsPosStd, gpsAltStd, gpsVelStd);
+  }
+
+  // The same for a fix that is `age` seconds old, with an error the caller judged
+  // (posStd and velStd). It is compared with where the filter was at that moment.
+  bool updateGps(const float pos[3], float ve, float vn, float age, float posStd, float velStd) {
+    float pOld[3], vOld[3]; past(age, pOld, vOld);
+    float de = ve - vOld[0], dn = vn - vOld[1], dv2 = de*de + dn*dn;
+    if (still && !wheelStopped() && ve*ve + vn*vn > gpsMoving * gpsMoving && dv2 < gpsNewSpeed * gpsNewSpeed && velStd < 0.3f) {
+      P[V0][V0] += dv2; P[V0 + 1][V0 + 1] += dv2;
+    }
+    return useFix(pos, ve, vn, pOld, vOld, posStd, 2 * posStd, velStd);
+  }
+
+  // The GPS is judged good but the filter keeps refusing it, so the filter must be
+  // the one that is wrong: make it unsure enough to believe this fix
+  void doubtSelf(const float pos[3], float ve, float vn, float age) {
+    float pOld[3], vOld[3]; past(age, pOld, vOld);
+    float gap[2] = {pos[0] - pOld[0], pos[1] - pOld[1]}, dv[2] = {ve - vOld[0], vn - vOld[1]};
+    for (int i = 0; i < 2; i++) { P[P0 + i][P0 + i] += gap[i] * gap[i]; P[V0 + i][V0 + i] += dv[i] * dv[i]; }
+    P[TH + 2][TH + 2] += 0.03f;                       // heading, about 10 degrees
+  }
+
+  // Position and speed `age` seconds ago (up to 1.27 s), as known now: later
+  // corrections are included
+  void past(float age, float pOld[3], float vOld[3]) const {
+    int back = (int)(age * 100 + 0.5f);
+    if (back < 0) back = 0;
+    if (back > KEEP - 1) back = KEEP - 1;
+    const float* h = trail[(trailAt - back) & (KEEP - 1)];
+    for (int i = 0; i < 3; i++) { pOld[i] = h[i] + fixP[i]; vOld[i] = h[3 + i] + fixV[i]; }
+  }
+
+  // Position `ahead` seconds after the last sample, for reading between samples
+  void positionAt(float ahead, float out[3]) const { for (int i = 0; i < 3; i++) out[i] = p[i] + v[i] * ahead; }
+
+  // How unsure the filter is, one standard deviation, per axis
+  float posStd() const { return sqrtf(0.5f * (P[P0][P0] + P[P0 + 1][P0 + 1])); }
+  float velStd() const { return sqrtf(0.5f * (P[V0][V0] + P[V0 + 1][V0 + 1])); }
+  bool  speedKnown() const { return still || wheelAge < 1; }
+
+ private:
+  bool useFix(const float pos[3], float ve, float vn, const float p[3], const float v[3],
+              float posStd, float altStd, float velStd) {
+    if (tooFar(P0, pos[0], pos[1], p, posStd, gpsPosGate) ||
+        tooFar(V0, ve, vn, v, velStd, gpsVelGate)) { gpsBad++; return false; }
     gpsBad = 0;
     gpsAge = 0;
     gpsSpeed = sqrtf(ve*ve + vn*vn);
@@ -287,10 +334,10 @@ struct Filter {
     memset(dx, 0, sizeof dx);
     for (int i = 0; i < 2; i++) {
       memset(h, 0, sizeof h); h[V0 + i] = 1;
-      scalarUpdate(h, vel[i] - v[i], gpsVelStd * gpsVelStd);
+      scalarUpdate(h, vel[i] - v[i], velStd * velStd);
     }
     for (int i = 0; i < 3; i++) {
-      float s = i < 2 ? gpsPosStd : gpsAltStd;
+      float s = i < 2 ? posStd : altStd;
       memset(h, 0, sizeof h); h[P0 + i] = 1;
       scalarUpdate(h, pos[i] - p[i], s * s);
     }
@@ -298,6 +345,7 @@ struct Filter {
     return true;
   }
 
+ public:
   // Forward speed from the wheel sensor, m/s. It is an average over the time
   // between pulses, so it is `delay` seconds old; the measured acceleration
   // brings it up to date. Returns false if it was ignored (a jammed or
@@ -340,7 +388,12 @@ struct Filter {
  private:
   bool  aiStill = false;
   float restA[3] = {0, 0, 0}, restW[3] = {0, 0, 0};   // last reading minus what was expected
+  float lastSpeed = 0;                                // last measured speed, m/s
   float shakeA = 0, shakeW = 0;                       // how hard it shakes, squared
+  static const int KEEP = 128;                        // 1.28 s at 100 Hz
+  float trail[KEEP][6] = {};                          // recent position and speed, without the corrections
+  float fixP[3] = {0, 0, 0}, fixV[3] = {0, 0, 0};     // all corrections added up
+  int   trailAt = 0;
   float fwdSum = 0, fwdTime = 0;   // forward acceleration since the last wheel speed
 
   bool wheelStopped() const { return wheelAge < 1 && fabsf(wheelSpeed) < 0.1f; }
@@ -397,6 +450,12 @@ struct Filter {
     bool moving = wheelAge < 1    ? fabsf(wheelSpeed) > 0.1f
                 : gpsAge   < 1.5f ? gpsSpeed > gpsMoving
                                   : speed > gpsMoving && speed > (aiOn ? 1 : 2) * speedStd;
+    // On a long stretch without any speed sensor the filter becomes unsure and may
+    // take a steady cruise for a stop. A real stop would have slowed it down first
+    if (keepCruise) {
+      if (wheelAge < 1) lastSpeed = fabsf(wheelSpeed); else if (gpsAge < 1.5f) lastSpeed = gpsSpeed;
+      else if (speed > gpsMoving && lastSpeed > 1 && speed > 0.35f * lastSpeed) moving = true;
+    }
     if (moving) stillCount = steadyCount = 0;
     still = stillCount >= stillNeed || steadyCount >= steadyNeed || (aiOn && aiStill && !moving);
   }
@@ -481,8 +540,8 @@ struct Filter {
   // Move the estimated errors into the nominal state, then reset them to zero
   void inject() {
     for (int i = 0; i < 3; i++) {
-      p[i]  += dx[P0 + i];
-      v[i]  += dx[V0 + i];
+      p[i]  += dx[P0 + i]; fixP[i] += dx[P0 + i];
+      v[i]  += dx[V0 + i]; fixV[i] += dx[V0 + i];
       ba[i] += dx[BA + i];
       bg[i] += dx[BG + i];
     }

@@ -18,7 +18,9 @@
 #include <string.h>
 
 #define STEP_M 0.05              // metres per pulse
-#define TICK_US 2000
+#ifndef TICK_US
+#define TICK_US 2000             // good up to 6 m/s; faster needs shorter ticks
+#endif
 
 typedef struct {
   pin_t a, b;

@@ -24,6 +24,7 @@
     [ "gps1:GND", "esp:GND.1", "black", [] ],
     [ "gps1:TX", "esp:RX2", "green", [] ],
     [ "gps1:RX", "esp:TX2", "purple", [] ],
+    [ "gps1:PPS", "esp:D34", "yellow", [] ],
     [ "wheel1:VCC", "esp:3V3", "red", [] ],
     [ "wheel1:GND", "esp:GND.1", "black", [] ],
     [ "wheel1:A", "esp:D32", "orange", [] ],

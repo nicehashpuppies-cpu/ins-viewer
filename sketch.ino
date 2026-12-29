@@ -2,7 +2,7 @@
 // (ESP32 + MPU-6050 + NEO-6M GPS + wheel sensor + BMP180 barometer). Wiring:
 //   MPU-6050: 3V3->VCC, GND->GND, D21->SDA, D22->SCL
 //   BMP180:   3V3->VCC, GND->GND, D21->SDA, D22->SCL (shares the I2C bus)
-//   GPS:      3V3->VCC, GND->GND, RX2 (16)->TX, TX2 (17)->RX
+//   GPS:      3V3->VCC, GND->GND, RX2 (16)->TX, TX2 (17)->RX, D34->PPS
 //   Wheel:    3V3->VCC, GND->GND, D32->A, D33->B (and, simulation only, TX2->SIM)
 //
 // What it does:
@@ -24,14 +24,17 @@
 //    push      a real 0.98 m move along x -> both navigators see it
 //    drive     a real 23.5 m drive along x that cruises at 2 m/s
 //    gps 0     ignore the GPS (gps 1 = use it again)
-//    spoof 100 fake GPS signal, 100 m off -> KF ignores it ("BAD"); spoof 0 ends it
+//    jam 18    jam the GPS, 18 dB over the noise -> "JAM"; jam 0 ends it
+//    block 80  block 80% of the sky, as between tall buildings (100 = tunnel)
+//    gpsai 0   turn off the neural network that judges the GPS (gpsai 1 = on)
+//    spoof 100 fake GPS signal, 100 m off -> KF ignores it ("FAKE"); spoof 0 ends it
 //    wheel 0   ignore the wheel sensor (wheel 1 = use it again); same for baro
 //    noise 1   realistic sensor noise -> free INS drifts, KF holds
 //    vib 0.1   strong vibration, 0.1 g -> KF never sees "still"; wheel and GPS
 //              hold it (add wheel 0 and gps 0 to see it drift)
 //    ai 1      shaking mode: a small neural network helps the KF see "still" while
 //              it shakes. Try: vib 0.1, wheel 0, gps 0, then ai 1 (ai 0 = off)
-//    clear     remove all added errors, noise and vibration, and turn the AI off
+//    clear     remove all added errors, noise and vibration, and turn shaking mode off
 // (ax, ay, az are in g; gx, gy, gz are in deg/s. Wokwi's own sliders move in
 // steps of 0.05 g and 1 deg/s, too coarse to act like a sensor bias.)
 //
@@ -39,7 +42,8 @@
 //
 // Files: sketch.ino, ins_kf.h (the navigator and filter), gps.h (reads the GPS
 // text), wheel.h (pulses to speed), bmp180.h (pressure to height), imu_noise.h
-// (sensor noise model), motion_ai.h (the neural network), gps-neo6m.chip.* and wheel.chip.* (the simulated GPS
+// (sensor noise model), motion_ai.h and gps_ai.h (the two neural
+// networks), gps-neo6m.chip.* and wheel.chip.* (the simulated GPS
 // module and wheel sensor), libraries.txt
 
 #include <Wire.h>
@@ -49,6 +53,7 @@
 #include "ins_kf.h"
 #include "imu_noise.h"
 #include "gps.h"
+#include "gps_ai.h"
 #include "wheel.h"
 #include "bmp180.h"
 
@@ -83,6 +88,17 @@ float trueX = 0, trueV = 0;      // where the board really is, m and m/s
 Gps gps;
 bool gpsOn = true;
 float spoof = 0;                 // m added to the position the GPS reports
+float jam = 0, block = 0;        // simulated jammer, dB over the noise; sky blocked, %
+
+// ---- GPS network: judges every GPS second, see gps_ai.h ----
+GpsGuard guard;
+bool gpsAi = true;
+const int PPS = 34;              // pulses at the exact moment a GPS position is for
+volatile uint32_t ppsUs = 0;
+volatile bool ppsSeen = false;
+uint32_t sampleUs = 0;           // when the last motion sample was taken
+
+void IRAM_ATTR onPps() { ppsUs = micros(); ppsSeen = true; }
 
 // ---- Wheel sensor: the interrupt counts pulses and notes when the last came ----
 const int WHEEL_A = 32, WHEEL_B = 33;
@@ -191,7 +207,8 @@ void runCommand(const char* s) {
     for (int i = 0; i < 3; i++) errA[i] = errW[i] = 0;
     noise.clear();
     gpsOn = wheelOn = baroOn = true;
-    spoof = weather = 0;
+    spoof = jam = block = weather = 0;
+    gpsAi = true;
     kf.useAi(false);
     Serial.println("Added errors removed");
   } else if (!strcmp(s, "push")) {
@@ -209,6 +226,17 @@ void runCommand(const char* s) {
   } else if (sscanf(s, "baro %f", &val) == 1) {
     baroOn = val > 0;
     Serial.println(baroOn ? "Barometer in use" : "Barometer ignored");
+  } else if (sscanf(s, "gpsai %f", &val) == 1) {
+    gpsAi = val > 0;
+    if (!gpsAi) kf.keepCruise = false;
+    guard = GpsGuard();
+    Serial.println(gpsAi ? "GPS network on" : "GPS network off");
+  } else if (sscanf(s, "jam %f", &val) == 1) {
+    jam = constrain(val, 0.0f, 40.0f);
+    Serial.printf("GPS jammer: %.0f dB over the noise\n", jam);
+  } else if (sscanf(s, "block %f", &val) == 1) {
+    block = constrain(val, 0.0f, 100.0f);
+    Serial.printf("Sky blocked: %.0f%%\n", block);
   } else if (sscanf(s, "ai %f", &val) == 1) {
     kf.useAi(val > 0);
     Serial.println(kf.aiOn ? "AI shaking mode on" : "AI off");
@@ -227,7 +255,7 @@ void runCommand(const char* s) {
     else             errW[axis - 'x'] = val / R2D;
     Serial.printf("Added error on %c%c: %.3f %s\n", kind, axis, val, kind == 'a' ? "g" : "deg/s");
   } else {
-    Serial.println("Commands: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | ai 1 | clear");
+    Serial.println("Commands: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | jam 18 | block 80 | gpsai 0 | ai 1 | clear");
   }
 }
 
@@ -256,14 +284,43 @@ float moveAccel() {
   return 0;
 }
 
+// Let the network judge this GPS second, and say so when something changes
+void judgeGps() {
+  bool wasJam = guard.jammed, wasFake = guard.faked;
+  noInterrupts();
+  uint32_t at = ppsUs;
+  interrupts();
+  float age = ppsSeen ? (int32_t)(sampleUs - at) * 1e-6f : 0.45f;   // no PPS wire: a typical delay
+  if (age < 0 || age > 1.2f) age = 0.45f;
+  guard.step(gps, kf, age);
+  if (guard.jammed != wasJam)
+    Serial.println(guard.jammed ? ">>> ALERT: GPS JAMMING DETECTED. Trusting the GPS less" : ">>> GPS jamming has ended");
+  if (guard.faked != wasFake)
+    Serial.println(guard.faked ? ">>> ALERT: FAKE GPS SIGNAL DETECTED. Ignoring the GPS" : ">>> GPS signal looks real again");
+}
+
+// One word for the state of the GPS
+const char* gpsWord() {
+  if (!gpsOn) return "off ";
+  if (gpsAi && guard.faked)  return "FAKE";
+  if (gpsAi && guard.jammed) return "JAM ";
+  return kf.gpsBad ? "BAD " : kf.gpsAge < 1.5f ? "ok  " : "none";
+}
+
 // Read whatever the GPS has sent, and give each new fix to the filter
 void readGps() {
   while (Serial2.available()) {
-    if (!gps.feed(Serial2.read()) || !gpsOn) continue;
+    bool fix = gps.feed(Serial2.read());
+    if (gps.report) {                        // all news of this second is in
+      gps.report = false;
+      if (gpsOn && gpsAi) judgeGps();
+    }
+    if (!fix || !gpsOn) continue;
     if (!gps.haveOrigin()) {
       if (!gps.settled()) continue;
       gps.setOrigin(kf.p);
     }
+    if (gpsAi) continue;                     // judgeGps() uses it once the rest has arrived
     float p[3];
     gps.toLocal(p);
     kf.updateGps(p, gps.ve, gps.vn);
@@ -292,7 +349,13 @@ void keepMqtt() {
 void setup() {
   Serial.setTxBufferSize(1024);   // room for whole lines, so printing never blocks
   Serial.begin(115200);
+  Serial2.setRxBufferSize(1024);             // a GPS second is about 450 bytes
   Serial2.begin(9600, SERIAL_8N1, 16, 17);   // GPS
+  // Ask a real u-blox module for its MON-HW message (gain, noise) once a second
+  const uint8_t ask[] = {0xB5, 0x62, 0x06, 0x01, 0x03, 0x00, 0x0A, 0x09, 0x01, 0x1E, 0x70, '\n'};
+  Serial2.write(ask, sizeof ask);
+  pinMode(PPS, INPUT);
+  attachInterrupt(digitalPinToInterrupt(PPS), onPps, RISING);
   Wire.begin(21, 22);
   Wire.setClock(400000);          // fast I2C, the MPU-6050's maximum
   writeReg(MPU, 0x6B, 0x00);   // wake up
@@ -339,7 +402,7 @@ void setup() {
 
   Serial.printf("Gravity %.3f m/s^2, start roll %.1f deg, pitch %.1f deg\n",
                 gravity, roll * R2D, pitch * R2D);
-  Serial.println("Navigating! Type a command: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | ai 1 | clear");
+  Serial.println("Navigating! Type a command: ax 0.01 | gz 0.5 | push | drive | noise 1 | vib 0.1 | gps 0 | wheel 0 | baro 0 | spoof 100 | jam 18 | block 80 | gpsai 0 | ai 1 | clear");
 }
 
 void loop() {
@@ -358,7 +421,7 @@ void loop() {
   uint32_t now = micros();
   if ((int32_t)(now - next) > 50000) next = now;  // after a stall, don't rush to catch up
   float dt = (now - last) * 1e-6f;
-  last = now;
+  last = sampleUs = now;
   t += dt;
 
   float a[3], w[3];
@@ -379,26 +442,29 @@ void loop() {
     float roll, pitch, yaw, fr, fp, fy;
     ins::quatToEuler(kf.q, roll, pitch, yaw);
     ins::quatToEuler(freeIns.q, fr, fp, fy);
+    float ahead = (micros() - now) * 1e-6f, here[3];   // bring the position up to this moment
+    kf.positionAt(ahead, here);
     float freeDist = sqrtf(freeIns.p[0]*freeIns.p[0] + freeIns.p[1]*freeIns.p[1]);
 
-    Serial.printf("t=%5.1fs  roll=%6.1f pitch=%6.1f yaw=%6.1f deg  |  x=%8.2f y=%8.2f z=%8.2f m"
+    Serial.printf("t=%7.3fs  roll=%6.1f pitch=%6.1f yaw=%6.1f deg  |  x=%8.2f y=%8.2f z=%8.2f m"
                   "  |  %s%s  freeINS=%8.2f m  bgz=%5.2f dps  bax=%6.3f"
-                  "  true=%8.2f m  GPS %s  wheel %s  %3.0f Hz  viewer code %s\n",
-                  t, roll * R2D, pitch * R2D, yaw * R2D, kf.p[0], kf.p[1], kf.p[2],
+                  "  true=%8.2f m  GPS %s +-%3.0f m  wheel %s  %3.0f Hz  viewer code %s\n",
+                  t + ahead, roll * R2D, pitch * R2D, yaw * R2D, here[0], here[1], here[2],
                   kf.still ? "STILL " : "MOVING", kf.aiOn ? " (AI on)" : "", freeDist, kf.bg[2] * R2D, kf.ba[0],
-                  trueX, !gpsOn ? "off " : kf.gpsBad ? "BAD " : kf.gpsAge < 1.5f ? "ok  " : "none",
+                  trueX, gpsWord(), gpsAi ? 2 * fmaxf(guard.posErr, 1) : 5.0f,
                   !wheelOn ? "off" : kf.wheelBad ? "BAD" : "ok ", rate, runCode);
 
     if (mqtt.connected()) {
-      char msg[400];
+      char msg[440];
       snprintf(msg, sizeof msg,
                "{\"t\":%.1f,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,"
                "\"x\":%.3f,\"y\":%.3f,\"z\":%.3f,\"still\":%d,"
                "\"froll\":%.2f,\"fpitch\":%.2f,\"fyaw\":%.2f,\"fx\":%.3f,\"fy\":%.3f,\"fz\":%.3f,"
-               "\"bax\":%.4f,\"bay\":%.4f,\"baz\":%.4f,\"bgx\":%.3f,\"bgy\":%.3f,\"bgz\":%.3f}",
+               "\"bax\":%.4f,\"bay\":%.4f,\"baz\":%.4f,\"bgx\":%.3f,\"bgy\":%.3f,\"bgz\":%.3f,\"jam\":%d,\"fake\":%d}",
                t, roll * R2D, pitch * R2D, yaw * R2D, kf.p[0], kf.p[1], kf.p[2], kf.still ? 1 : 0,
                fr * R2D, fp * R2D, fy * R2D, freeIns.p[0], freeIns.p[1], freeIns.p[2],
-               kf.ba[0], kf.ba[1], kf.ba[2], kf.bg[0] * R2D, kf.bg[1] * R2D, kf.bg[2] * R2D);
+               kf.ba[0], kf.ba[1], kf.ba[2], kf.bg[0] * R2D, kf.bg[1] * R2D, kf.bg[2] * R2D,
+               gpsAi && guard.jammed, gpsAi && guard.faked);
       mqtt.publish(mqttTopic, msg);
     }
   }
@@ -409,6 +475,7 @@ void loop() {
     readBaro();
     // Simulation only: tell the simulated GPS and wheel what the board really does
     Serial2.printf("$SIM,%.3f,0,0,%.3f,0,%.3f\n", trueX + spoof, trueV, trueV);
+    Serial2.printf("$ATK,%.0f,%.0f,%d\n", jam, block, spoof != 0);
   }
   if (count % 20 == 7) readWheel();
 }
