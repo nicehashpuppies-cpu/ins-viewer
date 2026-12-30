@@ -272,8 +272,9 @@ const paint = () => {
   const forced = document.documentElement.dataset.theme, [fill, line] = JET[(forced ? forced === 'dark' : darkMode.matches) ? 'dark' : 'light'];
   for (const g of [body, ghost]) g.traverse(o => { if (o.isLineSegments) o.material.color.setHex(line); else if (o.isMesh && o.material.side === THREE.DoubleSide) o.material.color.setHex(fill); });
 };
-darkMode.addEventListener('change', paint);
-new MutationObserver(paint).observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
+const repaint = () => { paint(); drawn = ''; };
+darkMode.addEventListener('change', repaint);
+new MutationObserver(repaint).observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
 paint();
 
 // orbit
@@ -285,7 +286,8 @@ stage.addEventListener('pointerup', () => { drag = null; stage.style.cursor = ''
 stage.addEventListener('wheel', e => { e.preventDefault(); r = Math.min(12, Math.max(3.5, r + e.deltaY * 0.005)); place(); }, {passive:false});
 place();
 
-const sized = new ResizeObserver(() => { const w = stage.clientWidth, h = stage.clientHeight; renderer.setSize(w, h, false); cam.aspect = w/h; cam.updateProjectionMatrix(); });
+let drawn = '';      // what the last picture showed; '' = draw again
+const sized = new ResizeObserver(() => { const w = stage.clientWidth, h = stage.clientHeight; renderer.setSize(w, h, false); cam.aspect = w/h; cam.updateProjectionMatrix(); drawn = ''; });
 sized.observe(stage);
 
 // ---------- controls ----------
@@ -486,11 +488,16 @@ function frameTick(now) {
       if (idx >= rows.length) { if (st.loop) { idx = 0; fuse.roll = fuse.pitch = fuse.yaw = 0; } else { idx = rows.length - 1; stopPlay(); } }
     }
   }
-  body.rotation.set(att.roll * D, att.pitch * D, att.yaw * D, 'ZYX');
-  $('hr').textContent = Math.round(att.roll) + '°';
-  $('hp').textContent = Math.round(att.pitch) + '°';
-  $('hy').textContent = Math.round(att.yaw) + '°';
-  renderer.render(scene, cam);
+  // Draw only when something changed: the simulation next to it needs the processor
+  const g = ghost.rotation, now3 = [att.roll, att.pitch, att.yaw, ghost.visible && [g.x, g.y, g.z], cam.position.x, cam.position.y, cam.position.z].join();
+  if (now3 !== drawn) {
+    drawn = now3;
+    body.rotation.set(att.roll * D, att.pitch * D, att.yaw * D, 'ZYX');
+    $('hr').textContent = Math.round(att.roll) + '°';
+    $('hp').textContent = Math.round(att.pitch) + '°';
+    $('hy').textContent = Math.round(att.yaw) + '°';
+    renderer.render(scene, cam);
+  }
   requestAnimationFrame(frameTick);
 }
 
