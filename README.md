@@ -13,7 +13,7 @@ A strapdown inertial navigation system running at 100 Hz on an ESP32, simulated 
 2. Runs two navigators on the same IMU data:
    - **Free INS:** quaternion attitude from the gyro, specific force rotated to the earth frame, gravity removed, integrated twice to velocity and position.
    - **INS + Kalman filter:** the same mechanization plus an error-state Kalman filter.
-3. Publishes both solutions over MQTT 10 times a second. The viewer shows the filtered attitude as a solid board and the free INS as a faint one, with both position paths.
+3. Publishes both solutions over MQTT 10 times a second. The viewer shows the filtered attitude as a jet and the free INS as a faint second jet, with both position paths.
 
 ## Try it
 
